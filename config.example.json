@@ -1,0 +1,35 @@
+{
+  "bind": "127.0.0.1",
+  "port": 8787,
+  "claudeBase": "https://claude.ai",
+  "defaultModel": null,
+  "timezone": "Asia/Shanghai",
+  "defaultCooldownSec": 1800,
+  "maxRetries": 4,
+  "allSpentPolicy": "hold",
+  "holdMaxMs": 300000,
+  "accounts": [
+    {
+      "name": "free-1",
+      "sessionKey": "sk-ant-sid01-REPLACE-WITH-YOUR-COOKIE",
+      "orgUuid": "",
+      "email": "",
+      "priority": 100,
+      "note": "第一个免费号"
+    },
+    {
+      "name": "free-2",
+      "sessionKey": "sk-ant-sid01-REPLACE-WITH-YOUR-COOKIE",
+      "orgUuid": "",
+      "email": "",
+      "priority": 100,
+      "note": "第二个免费号"
+    }
+  ],
+  "minGapMs": 3000,
+  "maxConcurrent": 2,
+  "apiKey": null,
+  "deployedToCage": false,
+  "userAgent": null,
+  "acceptLanguage": null
+}

@@ -1,0 +1,24 @@
+# 账号凭据，绝对不要提交
+config.json
+tokens/
+state.json
+*.token
+.pool.pid
+
+# 日志
+*.log
+logs/
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# 依赖（本项目零依赖，保留以防万一）
+node_modules/
+
+# 临时
+*.tmp
+.tmp/

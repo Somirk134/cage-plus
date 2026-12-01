@@ -1,0 +1,43 @@
+{
+  "name": "cage-plus",
+  "version": "1.0.0",
+  "description": "把多个 claude.ai 免费账号组成池子，提供 Anthropic/OpenAI 双协议接口，跑在 Claude-Cage 内",
+  "type": "commonjs",
+  "bin": {
+    "claude-pool": "bin/claude-pool.js"
+  },
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node bin/claude-pool.js start",
+    "status": "node bin/claude-pool.js status",
+    "doctor": "node bin/claude-pool.js doctor"
+  },
+  "files": [
+    "bin",
+    "src"
+  ],
+  "license": "MIT",
+  "dependencies": {},
+  "repository": {
+    "type": "git",
+    "url": "https://gitee.com/lancemorii-git/cage-plus.git"
+  },
+  "homepage": "https://gitee.com/lancemorii-git/cage-plus",
+  "bugs": {
+    "url": "https://gitee.com/lancemorii-git/cage-plus/issues"
+  },
+  "keywords": [
+    "claude",
+    "claude-ai",
+    "account-pool",
+    "load-balancer",
+    "anthropic",
+    "openai",
+    "claude-cage",
+    "proxy"
+  ],
+  "author": "lancemorii"
+}
