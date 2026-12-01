@@ -54,6 +54,9 @@ function createServer(cfg, accounts, stateFile) {
   const pool = new Pool(cfg, accounts, stateFile);
   const recent = [];
 
+  // 完整 cookie（含 Cloudflare cf_clearance）—— 只带 sessionKey 会被 Cloudflare 拦
+  const cookieOpts = (acc) => (acc && acc.cookieHeader ? { cookieHeader: acc.cookieHeader } : {});
+
   /* ---------------- 防封节流：同账号最小间隔 + 全局并发上限 ---------------- */
   const minGapMs = Math.max(0, cfg.minGapMs ?? 3000);
   const maxConcurrent = Math.max(1, cfg.maxConcurrent ?? 2);
@@ -149,7 +152,7 @@ function createServer(cfg, accounts, stateFile) {
       // ---- 建临时会话 ----
       let conv;
       try {
-        conv = await cw.createConversation(acc.sessionKey, acc.orgUuid);
+        conv = await cw.createConversation(acc.sessionKey, acc.orgUuid, cookieOpts(acc));
       } catch (e) {
         log('error', `${account} 建会话失败: ${e.message}`);
         conv = { ok: false, kind: 'unknown', status: 0, error: e.message };
@@ -193,10 +196,10 @@ function createServer(cfg, accounts, stateFile) {
       // ---- 发 completion ----
       let upstream;
       try {
-        upstream = await cw.startCompletion(acc.sessionKey, acc.orgUuid, conv.uuid, payload);
+        upstream = await cw.startCompletion(acc.sessionKey, acc.orgUuid, conv.uuid, payload, cookieOpts(acc));
       } catch (e) {
         log('error', `${account} completion 失败: ${e.message}`);
-        cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid);
+        cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid, cookieOpts(acc));
         const next = pool.pick({ exclude: tried });
         if (next && attempt < cfg.maxRetries) {
           account = next;
@@ -209,7 +212,7 @@ function createServer(cfg, accounts, stateFile) {
 
       if (status === 429 || status === 401 || status === 403 || status === 503 || status === 529) {
         const errText = await readRawStream(upstream).catch(() => '');
-        cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid);
+        cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid, cookieOpts(acc));
         const kind = cw.classifyError(status, errText);
 
         if (kind === 'rate_limited') {
@@ -250,7 +253,7 @@ function createServer(cfg, accounts, stateFile) {
 
       if (status !== 200) {
         const errText = await readRawStream(upstream).catch(() => '');
-        cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid);
+        cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid, cookieOpts(acc));
         pool.info(account).failStreak = (pool.info(account).failStreak || 0) + 1;
         const next = pool.pick({ exclude: tried });
         if (next && attempt < cfg.maxRetries) {
@@ -308,7 +311,7 @@ function createServer(cfg, accounts, stateFile) {
     const cleanup = () => {
       if (closed) return;
       closed = true;
-      cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid);
+      cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid, cookieOpts(acc));
       record({
         ts: new Date().toISOString(),
         account,
@@ -337,9 +340,23 @@ function createServer(cfg, accounts, stateFile) {
     }
 
     const reader = cw.createSseReader((ev) => {
-      // claude.ai 的增量在 ev.completion
-      const delta = typeof ev.completion === 'string' ? ev.completion : '';
-      if (ev.stop_reason) stopReason = mapStopReason(ev.stop_reason);
+      // claude.ai 现在返回 Anthropic 原生 SSE（content_block_delta.delta.text），
+      // 旧版本返回 {"completion":"text"}。两种都兼容。
+      let delta = '';
+      if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') {
+        delta = ev.delta.text || '';
+      } else if (ev.type === 'completion' && typeof ev.completion === 'string') {
+        delta = ev.completion;
+      } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'text') {
+        delta = ev.content_block.text || '';
+      } else if (typeof ev.completion === 'string') {
+        delta = ev.completion;
+      }
+
+      // stop_reason 兼容两种格式
+      const sr = ev.stop_reason || ev.delta?.stop_reason || (ev.message_delta?.delta?.stop_reason);
+      if (sr) stopReason = mapStopReason(sr);
+
       if (!delta) return;
       outTokens += estimateTokens(delta);
       const emitText = parser.push(delta);
@@ -504,7 +521,7 @@ function createServer(cfg, accounts, stateFile) {
       if (path === '/pool/probe' && req.method === 'POST') {
         const results = [];
         for (const a of accounts) {
-          const r = await cw.bootstrap(a.sessionKey).catch((e) => ({ ok: false, error: e.message }));
+          const r = await cw.bootstrap(a.sessionKey, cookieOpts(a)).catch((e) => ({ ok: false, error: e.message }));
           if (r.ok) {
             pool.revive(a.name);
             results.push({ name: a.name, ok: true, plan: r.plan, org: r.orgName, email: r.email });

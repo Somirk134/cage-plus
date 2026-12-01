@@ -43,16 +43,18 @@ function setHeaderProfile({ userAgent, acceptLanguage } = {}) {
 }
 
 function baseHeaders(sessionKey, extra = {}) {
+  const { cookieHeader, ...rest } = extra || {};
+  const cookie = cookieHeader || `sessionKey=${sessionKey}`;
   return {
     'user-agent': HEADER_PROFILE.userAgent,
     'accept-language': HEADER_PROFILE.acceptLanguage,
     accept: '*/*',
     'content-type': 'application/json',
     origin: DEFAULT_BASE,
-    referer: `${DEFAULT_BASE}/chat/`,
-    cookie: `sessionKey=${sessionKey}`,
+    referer: `${DEFAULT_BASE}/new`,
+    cookie,
     'accept-encoding': 'identity',
-    ...extra,
+    ...rest,
   };
 }
 
@@ -61,12 +63,12 @@ function baseHeaders(sessionKey, extra = {}) {
  * 流式场景用 requestStream()。
  */
 function requestOnce(opts) {
-  const { base = DEFAULT_BASE, method = 'GET', path, sessionKey, body, timeoutMs = 60000, extraHeaders } = opts;
+  const { base = DEFAULT_BASE, method = 'GET', path, sessionKey, body, timeoutMs = 60000, extraHeaders, cookieHeader } = opts;
   const u = new URL(path, base);
   const isHttps = u.protocol === 'https:';
   const payload = body == null ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
 
-  const headers = baseHeaders(sessionKey, extraHeaders);
+  const headers = baseHeaders(sessionKey, { ...(extraHeaders || {}), cookieHeader });
   if (payload) headers['content-length'] = payload.length;
 
   return new Promise((resolve, reject) => {
@@ -102,7 +104,7 @@ function requestOnce(opts) {
 
 /** 流式请求，直接返回上游 IncomingMessage（调用方自己消费 SSE） */
 function requestStream(opts) {
-  const { base = DEFAULT_BASE, method = 'POST', path, sessionKey, body, timeoutMs = 300000, extraHeaders } = opts;
+  const { base = DEFAULT_BASE, method = 'POST', path, sessionKey, body, timeoutMs = 300000, extraHeaders, cookieHeader } = opts;
   const u = new URL(path, base);
   const isHttps = u.protocol === 'https:';
   const payload = body == null ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
@@ -110,6 +112,7 @@ function requestStream(opts) {
   const headers = baseHeaders(sessionKey, {
     ...(extraHeaders || {}),
     accept: 'text/event-stream',
+    cookieHeader,
   });
   if (payload) headers['content-length'] = payload.length;
 
@@ -260,8 +263,9 @@ async function createConversation(sessionKey, orgUuid, opts = {}) {
 }
 
 /** 发 completion 请求，返回上游 SSE 流 */
-function startCompletion(sessionKey, orgUuid, chatUuid, payload) {
+function startCompletion(sessionKey, orgUuid, chatUuid, payload, opts = {}) {
   return requestStream({
+    ...opts,
     method: 'POST',
     path: `/api/organizations/${orgUuid}/chat_conversations/${chatUuid}/completion`,
     sessionKey,

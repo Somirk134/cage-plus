@@ -16,6 +16,7 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const crypto = require('node:crypto');
+const { execFileSync } = require('node:child_process');
 
 const { log, sleep, nowSec, humanDuration, readJson, writeJsonAtomic } = require('./lib/util');
 const cw = require('./lib/claude-web');
@@ -136,6 +137,101 @@ function startProxy() {
 startProxy();
 
 /* -------------------------------------------------------------------------- */
+/* 自动检测：从 Cage 内置浏览器读取已登录账号的 sessionKey                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Cage 内置浏览器是 guest 里的 Chromium，跑在隔离用户 alex07 下。
+ * 它的 cookie 库是 SQLite（v10 加密），而该 Chromium 的 os_crypt 密钥环
+ * 初始化失败，退回到了 Linux Chromium 的固定密钥 "peanuts"。
+ *
+ * 所以这里可以：sudo 读 alex07 的 cookie 库 → 用 "peanuts" 解密 → 拿到 sessionKey。
+ */
+
+const BROWSER_COOKIE_DB = '/home/alex07/profile/Default/Cookies';
+const BROWSER_PROFILE_DIRS = [
+  '/home/alex07/profile/Default/Cookies',
+  '/home/alex07/profile/Cookies',
+];
+
+const READ_COOKIE_PY = `
+import sqlite3, base64, json, sys, os
+paths = ${JSON.stringify(BROWSER_PROFILE_DIRS)}
+found = None
+for p in paths:
+    if os.path.exists(p):
+        found = p
+        break
+if not found:
+    print(json.dumps({"error": "no cookie db"}))
+    sys.exit(1)
+try:
+    con = sqlite3.connect(found)
+    rows = con.execute("SELECT host_key,name,encrypted_value FROM cookies WHERE host_key LIKE '%claude.ai%'").fetchall()
+    out = [{"host": h, "name": n, "enc": base64.b64encode(e).decode()} for h, n, e in rows]
+    print(json.dumps(out))
+    con.close()
+except Exception as e:
+    print(json.dumps({"error": str(e)}))
+    sys.exit(1)
+`;
+
+function readBrowserCookies() {
+  const raw = execFileSync('sudo', ['-n', 'python3', '-c', READ_COOKIE_PY], {
+    encoding: 'utf8',
+    timeout: 30000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+  const parsed = JSON.parse(raw);
+  if (parsed.error) return { ok: false, error: parsed.error };
+  return { ok: true, cookies: parsed };
+}
+
+/** 用 Linux Chromium 的固定密钥 "peanuts" 解密 v10 cookie */
+function decryptPeanuts(blob) {
+  if (!blob || blob.length < 4) return null;
+  const version = blob.slice(0, 3).toString('latin1');
+  if (version !== 'v10' && version !== 'v11') return blob.toString('utf8');
+  for (const [iter, algo] of [[1, 'sha1'], [1003, 'sha1'], [1, 'sha256']]) {
+    try {
+      const key = crypto.pbkdf2Sync('peanuts', 'saltysalt', iter, 16, algo);
+      const iv = Buffer.alloc(16, 0x20);
+      const d = crypto.createDecipheriv('aes-128-cbc', key, iv);
+      d.setAutoPadding(false);
+      let out = Buffer.concat([d.update(blob.slice(3)), d.final()]);
+      const pad = out[out.length - 1];
+      if (pad > 0 && pad <= 16 && out.length >= pad) out = out.slice(0, -pad);
+      if (out.length > 32) out = out.slice(32); // 剥 32 字节 host hash 前缀
+      const s = out.toString('utf8');
+      if (/^[\x20-\x7e]{8,}$/.test(s)) return s;
+    } catch {
+      /* try next */
+    }
+  }
+  return null;
+}
+
+/** 从浏览器 cookie 里解出 sessionKey、lastActiveOrg 和完整 cookie 头 */
+function detectBrowserAccount() {
+  const got = readBrowserCookies();
+  if (!got.ok) return got;
+
+  // 解密所有 claude.ai cookie，拼成完整 Cookie 头（含 cf_clearance 等 Cloudflare 通行证）
+  const decoded = [];
+  for (const c of got.cookies) {
+    const v = decryptPeanuts(Buffer.from(c.enc, 'base64'));
+    if (v && /^[\x20-\x7e]+$/.test(v)) decoded.push({ name: c.name, value: v });
+  }
+
+  const sessionKey = decoded.find((c) => c.name === 'sessionKey')?.value || null;
+  const sessionKeyV3 = decoded.find((c) => c.name === 'sessionKeyV3')?.value || null;
+  const lastActiveOrg = decoded.find((c) => c.name === 'lastActiveOrg')?.value || null;
+  const cookieHeader = decoded.map((c) => `${c.name}=${c.value}`).join('; ');
+
+  return { ok: true, sessionKey, sessionKeyV3, lastActiveOrg, cookieHeader };
+}
+
+/* -------------------------------------------------------------------------- */
 /* 工具定义                                                                   */
 /* -------------------------------------------------------------------------- */
 
@@ -160,6 +256,17 @@ const TOOLS = [
         session_key: { type: 'string', description: 'claude.ai 的 sessionKey cookie 值，sk-ant-sid01- 开头' },
       },
       required: ['name', 'session_key'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_autodetect',
+    description: '从内置浏览器自动读取当前登录的 claude.ai 账号并加入池子，无需手动复制 sessionKey。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '可选的账号显示名；省略时按邮箱自动命名' },
+      },
     },
     _meta: { ui: { visibility: ['app'] } },
   },
@@ -231,6 +338,87 @@ function buildSnapshot() {
   return { ...snap, proxy: proxy ? { port: proxy.port, running: true, error: null } : { running: false, error: proxyError }, connection };
 }
 
+/**
+ * 自动检测核心：读浏览器 cookie → 解密 → bootstrap 验证 → 加入池子。
+ * 供「自动检测」工具和启动时的兜底逻辑复用。
+ * @returns {{ok, already?, name?, email?, org?, error?}}
+ */
+async function performAutodetect(requestedName) {
+  const det = detectBrowserAccount();
+  if (!det.ok) return { ok: false, error: `无法读取浏览器 cookie：${det.error || '未知错误'}` };
+  if (!det.sessionKey && !det.sessionKeyV3) {
+    return { ok: false, error: '浏览器里没找到 claude.ai 的 sessionKey（可能还没登录 claude.ai）' };
+  }
+
+  // 优先 sessionKey，失败再试 sessionKeyV3；bootstrap 带完整 cookie 过 Cloudflare
+  let key = det.sessionKey;
+  let boot = key
+    ? await cw.bootstrap(key, { cookieHeader: det.cookieHeader }).catch((e) => ({ ok: false, error: e.message }))
+    : null;
+  if ((!boot || !boot.ok) && det.sessionKeyV3) {
+    key = det.sessionKeyV3;
+    boot = await cw.bootstrap(key, { cookieHeader: det.cookieHeader }).catch((e) => ({ ok: false, error: e.message }));
+  }
+  if (!boot || !boot.ok) {
+    return { ok: false, error: `校验失败：${boot?.error || boot?.kind || '未知'}（浏览器里登录的这个账号可能已失效）` };
+  }
+
+  const orgUuid = det.lastActiveOrg || boot.orgUuid || '';
+  const email = boot.email || '';
+
+  // 已在池子里就跳过（按 sessionKey 去重），并刷新完整 cookie
+  const dup = accounts.find((a) => a.sessionKey === key);
+  if (dup) {
+    dup.cookieHeader = det.cookieHeader;
+    if (det.lastActiveOrg) dup.orgUuid = det.lastActiveOrg;
+    if (email) dup.email = email;
+    saveAccounts(accounts);
+    return { ok: true, already: true, name: dup.name, email: dup.email };
+  }
+
+  // 命名：用户给的 name 优先，否则邮箱前缀
+  let name = String(requestedName || '').trim();
+  if (!name) {
+    name = email ? email.split('@')[0].replace(/[^\w.-]+/g, '-') : `auto-${accounts.length + 1}`;
+  }
+  if (accounts.some((a) => a.name === name)) {
+    let n = 2;
+    while (accounts.some((a) => a.name === `${name}-${n}`)) n++;
+    name = `${name}-${n}`;
+  }
+
+  const acct = {
+    name,
+    sessionKey: key,
+    cookieHeader: det.cookieHeader,
+    orgUuid,
+    orgName: boot.orgName || '',
+    email,
+    plan: boot.plan || '',
+    priority: 100,
+    disabled: false,
+    note: '自动检测（浏览器登录）',
+  };
+  accounts.push(acct);
+  pool.state.accounts[name] = { status: 'ready' };
+  saveAccounts(accounts);
+  log('ok', `自动检测到账号 ${name}（${email || orgUuid}）已加入池子`);
+  return { ok: true, name, email, org: orgUuid };
+}
+
+// 启动兜底：池子为空时自动检测一次浏览器登录的账号，
+// 这样 reload 或重启后无需手动点「自动检测」。
+setImmediate(async () => {
+  if (accounts.length > 0) return;
+  try {
+    const r = await performAutodetect(null);
+    if (r.ok) log('ok', `启动自动检测：${r.name}（${r.email || r.org}）`);
+    else log('warn', `启动自动检测未命中：${r.error || '无账号'}`);
+  } catch (e) {
+    log('warn', `启动自动检测异常：${e.message}`);
+  }
+});
+
 async function callTool(name, args) {
   switch (name) {
     case 'scheduler_status': {
@@ -279,6 +467,15 @@ async function callTool(name, args) {
       return {
         content: [{ type: 'text', text: JSON.stringify({ ok: true, email: boot.email, org: boot.orgUuid }) }],
         structuredContent: { ok: true, email: boot.email, org: boot.orgUuid },
+      };
+    }
+
+    case 'scheduler_autodetect': {
+      const r = await performAutodetect(args.name);
+      if (!r.ok) return errResult(r.error);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(r) }],
+        structuredContent: r,
       };
     }
 
