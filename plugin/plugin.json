@@ -1,0 +1,25 @@
+{
+  "name": "claude-scheduler",
+  "displayName": "Claude 账号调度器",
+  "version": "0.1.0",
+  "description": "把多个 claude.ai 免费账号组成池子，对外提供 Anthropic/OpenAI 双协议接口，一个账号撞到额度上限自动切到下一个。",
+  "icon": "icon.svg",
+  "engines": { "cage": ">=0.2.0" },
+  "kind": "guest",
+  "permissions": ["network"],
+  "categories": ["developer", "network"],
+  "contributes": {
+    "mcpServers": [
+      { "id": "scheduler", "command": ["node", "server.js"] }
+    ],
+    "views": [
+      {
+        "id": "scheduler",
+        "title": "调度器",
+        "icon": "icon.svg",
+        "entry": "view/index.html",
+        "server": "scheduler"
+      }
+    ]
+  }
+}

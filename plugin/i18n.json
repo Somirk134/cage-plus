@@ -1,0 +1,18 @@
+{
+  "zh-CN": { "displayName": "Claude 账号调度器", "description": "把多个 claude.ai 免费账号组成池子，一个账号撞到额度上限自动切到下一个，对外提供 Anthropic/OpenAI 双协议接口。" },
+  "zh-TW": { "displayName": "Claude 帳號調度器", "description": "把多個 claude.ai 免費帳號組成池子，一個帳號撞到額度上限自動切到下一個，對外提供 Anthropic/OpenAI 雙協定介面。" },
+  "en": { "displayName": "Claude Account Scheduler", "description": "Pool multiple claude.ai free accounts, fail over automatically when one hits its limit, and expose Anthropic/OpenAI dual-protocol endpoints." },
+  "ru": { "displayName": "Планировщик Claude", "description": "Объединяет бесплатные аккаунты claude.ai в пул и автоматически переключается при исчерпании лимита." },
+  "ar": { "displayName": "مجدول حسابات Claude", "description": "يجمع حسابات claude.ai المجانية في مجموعة ويتحول تلقائياً عند نفاد الحد." },
+  "fa": { "displayName": "زمان‌بند حساب Claude", "description": "حساب‌های رایگان claude.ai را در یک استخر ترکیب می‌کند و هنگام اتمام سهمیه جابه‌جا می‌شود." },
+  "ko": { "displayName": "Claude 계정 스케줄러", "description": "claude.ai 무료 계정을 풀로 묶고 한도 소진 시 자동 전환합니다." },
+  "es": { "displayName": "Planificador Claude", "description": "Agrupa cuentas gratuitas de claude.ai y cambia automáticamente al agotarse el límite." },
+  "my": { "displayName": "Claude Scheduler", "description": "claude.ai အခမဲ့အကောင့်များကို စုစည်းပြီး ကန့်သတ်ချက်ပြည့်သောအခါ အလိုအလျောက်ပြောင်းသည်။" },
+  "be": { "displayName": "Планавальнік Claude", "description": "Аб'ядноўвае бясплатныя акаўнты claude.ai ў пул і аўтаматычна пераключаецца." },
+  "ps": { "displayName": "Claude Scheduler", "description": "د claude.ai وړیا حسابونه سره یوځای کوي او د حد بشپړېدو پر مهال بدلوي." },
+  "prs": { "displayName": "Claude Scheduler", "description": "حساب‌های رایگان claude.ai را یکجا کرده و هنگام اتمام حد تعویض می‌کند." },
+  "am": { "displayName": "Claude መርሐግብር", "description": "የ claude.ai ነፃ መለያዎችን በማጣመር ገደብ ሲደርስ በራስ ይቀያየራል።" },
+  "so": { "displayName": "Claude Scheduler", "description": "Akoonada bilaashka ah ee claude.ai wuu isku xidhaa oo xadka marka la gaaro si toos ah ayuu beddelaa." },
+  "ti": { "displayName": "Claude Scheduler", "description": "ናጻ ኣካውንታት claude.ai ብምውህሃድ ምስ በጽሐ ባዕሉ ይቕየር።" },
+  "fr": { "displayName": "Planificateur Claude", "description": "Regroupe des comptes claude.ai gratuits et bascule automatiquement à l'épuisement du quota." }
+}

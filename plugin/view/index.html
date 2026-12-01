@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN" data-scheme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>调度器</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<main class="wrap">
+  <header class="head">
+    <div class="head-title">
+      <span class="dot" id="proxy-dot" aria-hidden="true"></span>
+      <h1>Claude 账号调度器</h1>
+    </div>
+    <div class="head-actions">
+      <button type="button" class="btn" id="btn-probe">检查账号</button>
+      <button type="button" class="btn btn-primary" id="btn-add">添加账号</button>
+    </div>
+  </header>
+
+  <!-- 连接信息 -->
+  <section class="conn" id="conn" hidden>
+    <div class="conn-row">
+      <span class="conn-label">代理地址</span>
+      <code id="conn-base">-</code>
+      <button type="button" class="mini-btn" id="btn-copy-base">复制</button>
+    </div>
+    <div class="conn-row">
+      <span class="conn-label">Claude Code</span>
+      <code id="conn-anthropic">-</code>
+      <button type="button" class="mini-btn" id="btn-copy-anthropic">复制</button>
+    </div>
+    <div class="conn-row">
+      <span class="conn-label">OpenAI</span>
+      <code id="conn-openai">-</code>
+      <button type="button" class="mini-btn" id="btn-copy-openai">复制</button>
+    </div>
+  </section>
+
+  <section class="conn-error" id="conn-error" hidden>
+    <span class="err-dot"></span> HTTP 代理未启动：<span id="conn-error-text"></span>
+  </section>
+
+  <!-- 统计条 -->
+  <section class="stats" id="stats" hidden>
+    <div class="stat"><span class="stat-num" id="st-switch">0</span><span class="stat-label">切号</span></div>
+    <div class="stat"><span class="stat-num" id="st-request">0</span><span class="stat-label">请求</span></div>
+    <div class="stat"><span class="stat-num" id="st-limited">0</span><span class="stat-label">限流</span></div>
+    <div class="stat"><span class="stat-num" id="st-dead">0</span><span class="stat-label">失效</span></div>
+    <div class="stat"><span class="stat-num" id="st-reject">0</span><span class="stat-label">拒绝</span></div>
+  </section>
+
+  <!-- 账号列表 -->
+  <section class="accounts" id="accounts"></section>
+
+  <!-- 空状态 -->
+  <section class="empty" id="empty" hidden>
+    <div class="empty-icon">◎</div>
+    <p>还没有账号。</p>
+    <p class="empty-sub">点右上角「添加账号」，粘贴 claude.ai 的 sessionKey。</p>
+    <button type="button" class="btn btn-primary" id="btn-add2">添加账号</button>
+  </section>
+
+  <p class="note" id="note">连接中…</p>
+</main>
+
+<!-- 添加账号对话框 -->
+<dialog class="dlg" id="dlg-add">
+  <form method="dialog" class="dlg-form" id="form-add">
+    <h2>添加账号</h2>
+    <p class="dlg-hint">浏览器登录 claude.ai → F12 → Application → Cookies → 复制 <code>sessionKey</code> 的值。</p>
+    <label>账号名<input type="text" id="f-name" placeholder="例如 free-1" autocomplete="off" /></label>
+    <label>sessionKey<input type="password" id="f-key" placeholder="sk-ant-sid01-..." autocomplete="off" /></label>
+    <div class="dlg-actions">
+      <button type="button" class="btn" id="btn-cancel">取消</button>
+      <button type="submit" class="btn btn-primary" id="btn-submit">校验并添加</button>
+    </div>
+    <p class="dlg-msg" id="dlg-msg"></p>
+  </form>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
