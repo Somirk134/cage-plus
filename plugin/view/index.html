@@ -40,6 +40,43 @@
       <div class="stat"><span class="stat-label">累计切换 / 限流</span><div><strong id="st-switch">—</strong><span class="stat-secondary">/</span><strong id="st-limited">—</strong></div><span class="stat-detail">调度事件</span></div>
     </section>
 
+    <div class="home-grid">
+      <!-- 左：调度策略 + 账号健康概览 -->
+      <div class="home-col">
+        <section class="panel home-card" aria-labelledby="strategy-title">
+          <div class="home-card-head">
+            <h2 id="strategy-title"><span data-icon="shuffle"></span>调度策略</h2>
+            <select id="strategy-select" class="strategy-select" aria-label="选择调度策略"></select>
+          </div>
+          <p class="strategy-desc" id="strategy-desc">综合优先级、剩余量、成功率，自动挑最稳的账号</p>
+          <div class="strategy-meta"><span class="muted">当前选中账号：</span><strong id="strategy-active">—</strong></div>
+        </section>
+
+        <section class="panel home-card" aria-labelledby="health-title">
+          <div class="home-card-head"><h2 id="health-title"><span data-icon="activity"></span>账号健康概览</h2><span class="muted" id="health-summary"></span></div>
+          <div class="health-list" id="health-list"></div>
+        </section>
+      </div>
+
+      <!-- 右：最近请求 + 快捷操作 -->
+      <div class="home-col">
+        <section class="panel home-card" aria-labelledby="recent-title">
+          <div class="home-card-head"><h2 id="recent-title"><span data-icon="clock"></span>最近请求</h2><button type="button" class="btn-text small" id="btn-goto-logs">查看全部</button></div>
+          <div class="recent-list" id="recent-list"></div>
+        </section>
+
+        <section class="panel home-card" aria-labelledby="quick-title">
+          <div class="home-card-head"><h2 id="quick-title"><span data-icon="zap"></span>快捷操作</h2></div>
+          <div class="quick-grid">
+            <button type="button" class="quick-btn" id="qa-usage"><span data-icon="chart"></span><b>刷新用量</b><small>读取上游 5h/7d 读数</small></button>
+            <button type="button" class="quick-btn" id="qa-probe"><span data-icon="refresh"></span><b>检查账号</b><small>验证 cookie 是否有效</small></button>
+            <button type="button" class="quick-btn" id="qa-autodetect"><span data-icon="scan"></span><b>同步浏览器</b><small>从浏览器导入登录账号</small></button>
+            <button type="button" class="quick-btn" id="qa-login"><span data-icon="plus"></span><b>浏览器登录</b><small>打开 claude.ai 登录新号</small></button>
+          </div>
+        </section>
+      </div>
+    </div>
+
     <details class="connection panel" id="conn" hidden>
       <summary><span class="section-title"><span data-icon="link"></span>接入配置</span><code id="conn-base">—</code><span class="summary-hint">展开配置</span></summary>
       <div class="connection-body">

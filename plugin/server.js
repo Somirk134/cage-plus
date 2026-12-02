@@ -92,7 +92,30 @@ const CFG = {
 
 function loadAccounts() {
   const raw = readJson(ACCOUNTS_FILE, { accounts: [] });
-  return (raw.accounts || []).filter((a) => a && a.name && a.sessionKey);
+  const list = (raw.accounts || []).filter((a) => a && a.name && a.sessionKey);
+  // 兜底补 addedAt（早期版本没有这个字段）：按数组顺序递增，越靠前导入越早，
+  // 并以 accounts.json 的 mtime 为基准，保证 reload 后稳定不变。
+  let base = Math.floor(Date.now() / 1000);
+  try {
+    base = Math.floor(fs.statSync(ACCOUNTS_FILE).mtimeMs / 1000) || base;
+  } catch {
+    /* 文件不存在时用当前时间 */
+  }
+  let patched = false;
+  list.forEach((account, index) => {
+    if (!Number.isFinite(Number(account.addedAt)) || Number(account.addedAt) <= 0) {
+      account.addedAt = base - (list.length - index) * 60;
+      patched = true;
+    }
+  });
+  if (patched) {
+    try {
+      writeJsonAtomic(ACCOUNTS_FILE, { accounts: list });
+    } catch {
+      /* 写失败不阻塞启动，下次再补 */
+    }
+  }
+  return list;
 }
 
 function saveAccounts(accounts) {
@@ -201,6 +224,88 @@ function readBrowserCookies() {
   return { ok: true, cookies: parsed };
 }
 
+/**
+ * 通过浏览器控制 API 读 cookie（优先方案）。
+ * 优点：能读无痕（incognito）标签、拿到明文、不受 v10/v11 加密和 keyring 限制。
+ * 浏览器控制服务在 guest 内 127.0.0.1:18500，token 在 /etc/claude-cage/browser-control.json。
+ */
+const BROWSER_CONTROL_FILE = '/etc/claude-cage/browser-control.json';
+const BROWSER_CONTROL_URL = 'http://127.0.0.1:18500/cookies';
+// 完整 cookie 头需要的关键项（sessionKey 认证 + Cloudflare 通行证）
+const WANTED_COOKIES = ['sessionKey', 'sessionKeyV3', 'lastActiveOrg', 'cf_clearance', '__cf_bm', '_dd_s', '_cfuvid'];
+
+function readCookiesViaBrowserApi(urls = ['https://claude.ai/new', 'https://claude.ai/']) {
+  let token;
+  try {
+    // 该文件仅 root 可读，用 sudo -n 读（与读 cookie 库一致）
+    const raw = execFileSync('sudo', ['-n', 'cat', BROWSER_CONTROL_FILE], {
+      encoding: 'utf8',
+      timeout: 15000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    token = JSON.parse(raw).token;
+  } catch (e) {
+    try {
+      token = JSON.parse(fs.readFileSync(BROWSER_CONTROL_FILE, 'utf8')).token;
+    } catch (e2) {
+      return { ok: false, error: `读不到浏览器控制 token：${e2.message || e.message}` };
+    }
+  }
+  const post = (body) => {
+    const out = execFileSync(
+      'curl',
+      ['-s', '-m', '15', '-X', 'POST', BROWSER_CONTROL_URL, '-H', `Authorization: Bearer ${token}`, '-H', 'Content-Type: application/json', '-d', JSON.stringify(body)],
+      { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    return JSON.parse(out);
+  };
+
+  let lastError = '浏览器里没有 claude.ai 标签';
+  for (const url of urls) {
+    let list;
+    try {
+      list = post({ url, mode: 'list', scope: 'site' });
+    } catch (e) {
+      lastError = e.message;
+      continue;
+    }
+    if (!list || !Array.isArray(list.cookies) || !list.cookies.length) {
+      lastError = list?.error || `标签 ${url} 没有可读 cookie`;
+      continue;
+    }
+    const wanted = list.cookies.filter((c) => WANTED_COOKIES.includes(c.name));
+    const found = {};
+    const all = {};
+    for (const c of wanted) {
+      try {
+        const detail = post({ url, mode: 'details', scope: 'site', cookieKey: c.key });
+        if (detail && typeof detail.value === 'string' && detail.value) {
+          all[c.name] = detail.value;
+          if (['sessionKey', 'sessionKeyV3', 'lastActiveOrg'].includes(c.name)) found[c.name] = detail.value;
+        }
+      } catch {
+        /* 单个 cookie 读失败跳过 */
+      }
+    }
+    if (!found.sessionKey && !found.sessionKeyV3) {
+      lastError = `标签 ${url} 里没有 sessionKey（可能未登录）`;
+      continue;
+    }
+    const cookieHeader = Object.entries(all).map(([k, v]) => `${k}=${v}`).join('; ');
+    return {
+      ok: true,
+      sessionKey: found.sessionKey || null,
+      sessionKeyV3: found.sessionKeyV3 || null,
+      lastActiveOrg: found.lastActiveOrg || null,
+      cookieHeader,
+      incognito: Boolean(list.incognito),
+      hostname: list.hostname || 'claude.ai',
+      via: 'browser-api',
+    };
+  }
+  return { ok: false, error: lastError };
+}
+
 /** 用 Linux Chromium 的固定密钥 "peanuts" 解密 v10 cookie */
 function decryptPeanuts(blob) {
   if (!blob || blob.length < 4) return null;
@@ -225,10 +330,20 @@ function decryptPeanuts(blob) {
   return null;
 }
 
-/** 从浏览器 cookie 里解出 sessionKey、lastActiveOrg 和完整 cookie 头 */
+/**
+ * 从浏览器读取当前登录账号的凭据。
+ * 优先走浏览器控制 API（能读无痕标签、拿到明文），失败再回退读 cookie 文件（旧方式）。
+ */
 function detectBrowserAccount() {
+  // 1) 优先：浏览器控制 API（支持无痕标签，不受加密限制）
+  const viaApi = readCookiesViaBrowserApi();
+  if (viaApi.ok) return viaApi;
+
+  // 2) 回退：读 Chromium 的 cookie 文件并用 peanuts 解密（只支持普通 profile 的 v10）
   const got = readBrowserCookies();
-  if (!got.ok) return got;
+  if (!got.ok) {
+    return { ok: false, error: `${viaApi.error || '浏览器 API 读取失败'}；cookie 文件读取也失败：${got.error}` };
+  }
 
   // 解密所有 claude.ai cookie，拼成完整 Cookie 头（含 cf_clearance 等 Cloudflare 通行证）
   const decoded = [];
@@ -242,7 +357,7 @@ function detectBrowserAccount() {
   const lastActiveOrg = decoded.find((c) => c.name === 'lastActiveOrg')?.value || null;
   const cookieHeader = decoded.map((c) => `${c.name}=${c.value}`).join('; ');
 
-  return { ok: true, sessionKey, sessionKeyV3, lastActiveOrg, cookieHeader };
+  return { ok: true, sessionKey, sessionKeyV3, lastActiveOrg, cookieHeader, via: 'cookie-file' };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -314,6 +429,22 @@ const TOOLS = [
       type: 'object',
       properties: { name: { type: 'string' } },
       required: ['name'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_set_strategy',
+    description: '切换账号调度策略：默认（健康度）、优先剩余量多、优先用得最少、按导入时间、按优先级、严格轮询。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        strategy: {
+          type: 'string',
+          description: '策略 ID：default / most-remaining / least-used / oldest / priority / round-robin',
+          enum: ['default', 'most-remaining', 'least-used', 'oldest', 'priority', 'round-robin'],
+        },
+      },
+      required: ['strategy'],
     },
     _meta: { ui: { visibility: ['app'] } },
   },
@@ -451,6 +582,7 @@ async function performAutodetect(requestedName) {
     plan: boot.plan || '',
     priority: 100,
     disabled: false,
+    addedAt: Math.floor(Date.now() / 1000),
     note: '自动检测（浏览器登录）',
   };
   accounts.push(acct);
@@ -660,6 +792,7 @@ async function callTool(name, args) {
         plan: boot.plan || '',
         priority: 100,
         disabled: false,
+        addedAt: Math.floor(Date.now() / 1000),
         note: '',
       };
       accounts.push(acct);
@@ -717,6 +850,18 @@ async function callTool(name, args) {
       if (!pool.state.accounts[name]) return errResult(`没有账号 "${name}"`);
       pool.forceSwitch(name);
       return { content: [{ type: 'text', text: 'ok' }], structuredContent: { ok: true, active: pool.pick() } };
+    }
+
+    case 'scheduler_set_strategy': {
+      const valid = ['default', 'most-remaining', 'least-used', 'oldest', 'priority', 'round-robin'];
+      const next = String(args.strategy || '').trim();
+      if (!valid.includes(next)) return errResult(`不支持的策略：${next || '(空)'}`);
+      const applied = pool.setStrategy(next);
+      const label = (pool.constructor.STRATEGIES || []).find((s) => s.id === applied)?.label || applied;
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, strategy: applied, label }) }],
+        structuredContent: { ok: true, strategy: applied, label, active: pool.pick() },
+      };
     }
 
     case 'scheduler_set_enabled': {

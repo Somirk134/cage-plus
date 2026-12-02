@@ -28,6 +28,7 @@ class Pool {
     this.state = {
       cursor: 0,
       manualSelection: null,
+      strategy: 'default',
       accounts: {},
       events: [],
       recent: [],
@@ -53,6 +54,7 @@ class Pool {
     if (typeof saved.manualSelection === 'string' && this.account(saved.manualSelection)) {
       this.state.manualSelection = saved.manualSelection;
     }
+    if (typeof saved.strategy === 'string') this.state.strategy = saved.strategy;
     if (Array.isArray(saved.events)) this.state.events = saved.events.slice(-200);
     if (Array.isArray(saved.recent)) this.state.recent.splice(0, this.state.recent.length, ...saved.recent.slice(-300));
     if (Array.isArray(saved.usageEvents)) {
@@ -142,13 +144,104 @@ class Pool {
 
   /* ------------------------------ 选号 ------------------------------ */
 
+  /** 可用调度策略列表（供前端展示/校验） */
+  static get STRATEGIES() {
+    return [
+      { id: 'default', label: '默认（健康度）', desc: '综合优先级、剩余量、成功率，自动挑最稳的账号' },
+      { id: 'most-remaining', label: '优先剩余量多', desc: '5h 用量最低的账号优先，尽量用额度充裕的号' },
+      { id: 'least-used', label: '优先用得最少', desc: '近 5h 请求次数最少的账号优先，均衡消耗' },
+      { id: 'oldest', label: '按导入时间', desc: '最早导入的账号先用，按顺序消耗' },
+      { id: 'priority', label: '按优先级', desc: '仅按优先级数字，越小越优先' },
+      { id: 'round-robin', label: '严格轮询', desc: '最久未使用的账号优先，均匀轮转' },
+    ];
+  }
+
+  setStrategy(id) {
+    const valid = Pool.STRATEGIES.map((s) => s.id);
+    const next = valid.includes(id) ? id : 'default';
+    if (this.state.strategy !== next) {
+      this.state.strategy = next;
+      this._event('strategy', next, '切换调度策略');
+      this.save();
+    }
+    return this.state.strategy;
+  }
+
+  strategy() {
+    return this.state.strategy || 'default';
+  }
+
+  /**
+   * 按当前策略排序候选账号。
+   * @returns {Array} 已排序的账号数组（最优在前）
+   */
+  rankCandidates(candidates) {
+    const strategy = this.strategy();
+    const list = candidates.slice();
+    const lastUsed = (n) => this.info(n).lastUsed || 0;
+    const priority = (a) => a.priority ?? 100;
+    const addedAt = (a) => a.addedAt || 0;
+    const used5h = (n) => {
+      const u = this.usage(n);
+      return u.window5h?.observedRequests ?? 0;
+    };
+    const remainingPct = (n) => {
+      const pct = this.fiveHourPercent(n);
+      return pct == null ? -1 : pct; // 无读数排最前（视为最充裕）
+    };
+
+    switch (strategy) {
+      case 'most-remaining':
+        list.sort((x, y) => {
+          const rx = remainingPct(x.name);
+          const ry = remainingPct(y.name);
+          if (rx !== ry) return rx - ry;
+          return lastUsed(x.name) - lastUsed(y.name);
+        });
+        break;
+      case 'least-used':
+        list.sort((x, y) => {
+          const ux = used5h(x.name);
+          const uy = used5h(y.name);
+          if (ux !== uy) return ux - uy;
+          return lastUsed(x.name) - lastUsed(y.name);
+        });
+        break;
+      case 'oldest':
+        list.sort((x, y) => {
+          const ax = addedAt(x);
+          const ay = addedAt(y);
+          if (ax !== ay) return ax - ay;
+          return priority(x) - priority(y);
+        });
+        break;
+      case 'priority':
+        list.sort((x, y) => {
+          const px = priority(x);
+          const py = priority(y);
+          if (px !== py) return px - py;
+          return lastUsed(x.name) - lastUsed(y.name);
+        });
+        break;
+      case 'round-robin':
+        list.sort((x, y) => lastUsed(x.name) - lastUsed(y.name));
+        break;
+      default: {
+        // default：健康度评分，同分轮询
+        list.sort((x, y) => {
+          const sx = this.healthScore(x.name);
+          const sy = this.healthScore(y.name);
+          if (sx !== sy) return sy - sx;
+          return lastUsed(x.name) - lastUsed(y.name);
+        });
+      }
+    }
+    return list;
+  }
+
   /**
    * 选一个可用账号。
-   * 排序：先按「健康度评分」分层，同分时用 lastUsed 最久没用过的（轮询），
-   * 这样同一优先级的多个号会被均匀用掉，而不是逮着一个烧。
-   *
-   * 健康度综合：优先级、上游用量（越接近满越低）、连续失败次数。
-   * 用量读数来自 message_limit 事件 / usage 接口，没有读数时不做用量惩罚。
+   * 优先级：手动指定 > 会话亲和 > 当前策略排序。
    */
   pick(opts = {}) {
     const { exclude = null, sticky = null } = opts;
@@ -172,15 +265,8 @@ class Pool {
           if (hit) return hit.name;
         }
       }
-      candidates.sort((x, y) => {
-        const sx = this.healthScore(x.name);
-        const sy = this.healthScore(y.name);
-        if (sx !== sy) return sy - sx;
-        const lx = this.info(x.name).lastUsed || 0;
-        const ly = this.info(y.name).lastUsed || 0;
-        return lx - ly;
-      });
-      return candidates[0].name;
+      const ranked = this.rankCandidates(candidates);
+      return ranked[0].name;
     }
 
     // 全都不可用：退而求其次，挑最快解冻的（用于 hold 策略）
@@ -490,6 +576,8 @@ class Pool {
       reliefIn: this.reliefIn(),
       stats: this.state.stats,
       allSpentPolicy: this.cfg.allSpentPolicy,
+      strategy: this.strategy(),
+      strategies: Pool.STRATEGIES,
       accounts: this.accounts.map((a) => {
         const st = this.status(a.name);
         const i = this.info(a.name);
@@ -502,9 +590,11 @@ class Pool {
           orgName: a.orgName || '',
           email: a.email || '',
           plan: a.plan || '',
+          addedAt: a.addedAt || null,
           status: st,
           active: a.name === active,
           healthScore: this.healthScore(a.name),
+          fiveHourPercent: this.fiveHourPercent(a.name),
           requestCount: i.requestCount || 0,
           limitedCount: i.limitedCount || 0,
           usage: this.usage(a.name, now),

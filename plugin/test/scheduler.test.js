@@ -385,6 +385,94 @@ test('snapshot 包含 circuit 字段', () => {
   assert.strictEqual(snap.circuit.status, 'closed');
 });
 
+console.log('\n=== pool.js: 调度策略 ===');
+test('setStrategy：非法值回落到 default', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a')], sf);
+  assert.strictEqual(pool.setStrategy('nonsense'), 'default');
+  assert.strictEqual(pool.setStrategy('most-remaining'), 'most-remaining');
+  assert.strictEqual(pool.strategy(), 'most-remaining');
+});
+
+test('策略 most-remaining：剩余量多的优先', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b')], sf);
+  pool.setStrategy('most-remaining');
+  pool.setQuota('a', { fiveHour: { utilizationPercent: 90 } });
+  pool.setQuota('b', { fiveHour: { utilizationPercent: 5 } });
+  assert.strictEqual(pool.pick(), 'b', '用量低的应优先');
+});
+
+test('策略 least-used：用得少的优先', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b')], sf);
+  pool.setStrategy('least-used');
+  const now = Math.floor(Date.now() / 1000);
+  for (let i = 0; i < 5; i++) pool.noteUsage('a', { ts: now - i, status: 'success', usage: { input_tokens: 1, output_tokens: 1 } });
+  assert.strictEqual(pool.pick(), 'b', '请求少的应优先');
+});
+
+test('策略 oldest：导入时间早的优先', () => {
+  const sf = tempStateFile();
+  const pool = makePool([
+    makeAccount('new', { addedAt: 2000 }),
+    makeAccount('old', { addedAt: 1000 }),
+  ], sf);
+  pool.setStrategy('oldest');
+  assert.strictEqual(pool.pick(), 'old');
+});
+
+test('策略 priority：优先级数字小的优先', () => {
+  const sf = tempStateFile();
+  const pool = makePool([
+    makeAccount('low', { priority: 200 }),
+    makeAccount('high', { priority: 10 }),
+  ], sf);
+  pool.setStrategy('priority');
+  assert.strictEqual(pool.pick(), 'high');
+});
+
+test('策略 round-robin：最久未用的优先', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b')], sf);
+  pool.setStrategy('round-robin');
+  pool.info('a').lastUsed = 2000;
+  pool.info('b').lastUsed = 1000;
+  assert.strictEqual(pool.pick(), 'b');
+});
+
+test('策略持久化：restore 后保留', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a')], sf);
+  pool.setStrategy('round-robin');
+  pool.saveNow();
+  const pool2 = makePool([makeAccount('a')], sf);
+  pool2.restore(JSON.parse(fs.readFileSync(sf, 'utf8')));
+  assert.strictEqual(pool2.strategy(), 'round-robin');
+});
+
+test('snapshot 暴露 strategy / strategies / addedAt / fiveHourPercent', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a', { addedAt: 1234 })], sf);
+  pool.setStrategy('least-used');
+  pool.setQuota('a', { fiveHour: { utilizationPercent: 42 } });
+  const snap = pool.snapshot();
+  assert.strictEqual(snap.strategy, 'least-used');
+  assert.ok(Array.isArray(snap.strategies) && snap.strategies.length >= 5);
+  assert.strictEqual(snap.accounts[0].addedAt, 1234);
+  assert.strictEqual(snap.accounts[0].fiveHourPercent, 42);
+});
+
+test('manualSelection 优先于所有策略', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b')], sf);
+  pool.setStrategy('most-remaining');
+  pool.setQuota('a', { fiveHour: { utilizationPercent: 95 } });
+  pool.setQuota('b', { fiveHour: { utilizationPercent: 1 } });
+  pool.forceSwitch('a');
+  assert.strictEqual(pool.pick(), 'a', '手动指定应优先');
+});
+
 console.log('\n=== transform.js: 回归 ===');
 test('toWebPayload：基本转换', () => {
   const { payload } = toWebPayload({ messages: [{ role: 'user', content: '你好' }] }, {});

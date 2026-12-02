@@ -27,6 +27,9 @@ const ICONS = {
   chevron: '<path d="m9 18 6-6-6-6"/>',
   claude: '<path d="M12 2.5 14.4 9.6 21.5 12l-7.1 2.4L12 21.5l-2.4-7.1L2.5 12l7.1-2.4L12 2.5Z"/><path d="m19 2 .8 2.2L22 5l-2.2.8L19 8l-.8-2.2L16 5l2.2-.8L19 2Z"/>',
   pause: '<path d="M8 5v14M16 5v14"/>',
+  shuffle: '<path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  zap: '<path d="M13 2 3 14h7l-1 8 10-12h-7l1-8Z"/>',
 };
 
 function icon(name) {
@@ -407,6 +410,96 @@ function renderEvents(events = []) {
     tbody.appendChild(row);
   }
 }
+function renderHome(data) {
+  const strategies = data.strategies || [];
+  const current = data.strategy || 'default';
+  const select = $('strategy-select');
+  // 只在策略列表变化时重建选项，避免刷新时丢失焦点
+  if (select.dataset.sig !== String(strategies.length) + current) {
+    select.innerHTML = strategies.map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.label)}</option>`).join('');
+    select.value = current;
+    select.dataset.sig = String(strategies.length) + current;
+  } else {
+    select.value = current;
+  }
+  const active = strategies.find((s) => s.id === current);
+  $('strategy-desc').textContent = active?.desc || '';
+  $('strategy-active').textContent = data.active || '—';
+
+  renderHealthList(data.accounts || []);
+  renderHomeRecent(Array.isArray(data.recent) ? data.recent : []);
+}
+
+function renderHealthList(accounts) {
+  const root = $('health-list');
+  root.innerHTML = '';
+  if (!accounts.length) {
+    root.innerHTML = '<p class="muted small-pad">还没有账号，点右上角「浏览器登录」或「同步浏览器账号」加入。</p>';
+    $('health-summary').textContent = '';
+    return;
+  }
+  const ready = accounts.filter((a) => !a.disabled && a.status === 'ready').length;
+  $('health-summary').textContent = `${ready}/${accounts.length} 可用`;
+  for (const a of accounts) {
+    const row = node('div', 'health-row');
+    const left = node('div', 'health-left');
+    const nameRow = node('div', 'health-name');
+    nameRow.appendChild(node('strong', '', safeText(a.name)));
+    if (a.active) nameRow.appendChild(node('span', 'badge b-active', '当前'));
+    if (a.disabled) nameRow.appendChild(node('span', 'badge b-disabled', '已停用'));
+    left.appendChild(nameRow);
+    // 5h / 7d 迷你用量条
+    const bars = node('div', 'health-bars');
+    for (const [label, key] of [['5h', 'fiveHour'], ['7d', 'sevenDay']]) {
+      const reading = quotaWindow(a.quota, key);
+      const pct = quotaPercent(reading);
+      const wrap = node('div', 'health-bar-row');
+      wrap.appendChild(node('span', 'health-bar-label', label));
+      const bar = node('div', 'health-bar');
+      if (pct != null) {
+        const fill = node('div', `health-fill${pct >= 95 ? ' full' : pct >= 80 ? ' warning' : ''}`);
+        fill.style.width = `${pct}%`;
+        bar.appendChild(fill);
+      }
+      wrap.appendChild(bar);
+      wrap.appendChild(node('span', 'health-bar-val', pct == null ? '—' : `${Math.round(pct)}%`));
+      bars.appendChild(wrap);
+    }
+    left.appendChild(bars);
+    row.appendChild(left);
+    const right = node('div', 'health-right');
+    const [label, status] = accountStatus(a);
+    const badge = node('span', `badge b-${status}`);
+    badge.appendChild(node('i', 'dot'));
+    badge.appendChild(document.createTextNode(label));
+    right.appendChild(badge);
+    right.appendChild(node('span', 'health-score', `健康 ${Math.round(a.healthScore ?? 0)}`));
+    row.appendChild(right);
+    root.appendChild(row);
+  }
+}
+
+function renderHomeRecent(recent) {
+  const root = $('recent-list');
+  root.innerHTML = '';
+  if (!recent.length) {
+    root.innerHTML = '<p class="muted small-pad">还没有请求记录，接入 Agent 后这里会实时显示。</p>';
+    return;
+  }
+  for (const r of recent.slice(0, 5)) {
+    const row = node('div', 'recent-row');
+    const [label, status] = statusLabel(r.status);
+    row.appendChild(node('span', `recent-dot ${status}`));
+    const main = node('div', 'recent-main');
+    main.appendChild(node('span', 'recent-account', safeText(r.account)));
+    main.appendChild(node('span', 'recent-sub', `${safeText(r.model)} · ${(Number(durationMs(r) || 0) / 1000).toFixed(2)}s`));
+    row.appendChild(main);
+    row.appendChild(node('span', `recent-status ${status}`, label));
+    row.appendChild(node('span', 'recent-time', formatTime(r.ts, r.tsIso).slice(-8)));
+    root.appendChild(row);
+  }
+}
+
 function render(data) {
   snapshot = data;
   const conn = data.connection;
@@ -446,6 +539,7 @@ function render(data) {
   $('st-switch').textContent = fmtNum(st.switches);
   $('st-limited').textContent = fmtNum(st.rateLimited);
   renderAccounts(data);
+  renderHome(data);
   const recent = Array.isArray(data.recent) ? data.recent : [];
   if (activeTab === 'requests') renderRequestLogs(recent);
   else renderEvents(data.events || []);
@@ -597,6 +691,25 @@ function triggerDownload(csv, filename) {
 }
 
 paintIcons();
+$('strategy-select').onchange = async (e) => {
+  const next = e.target.value;
+  try {
+    const r = await callTool('scheduler_set_strategy', { strategy: next });
+    setNotice(`调度策略已切换为「${r?.label || next}」`);
+    await refresh();
+  } catch (err) {
+    setNotice(err.message, 'error');
+    await refresh();
+  }
+};
+$('btn-goto-logs').onclick = () => {
+  const tab = document.querySelector('[data-page="logs"]');
+  if (tab) tab.click();
+};
+$('qa-usage').onclick = () => doUsage($('qa-usage'));
+$('qa-probe').onclick = () => doProbe(null, $('qa-probe'));
+$('qa-autodetect').onclick = () => doAutodetect($('qa-autodetect'));
+$('qa-login').onclick = () => doBrowserLogin($('qa-login'));
 $('btn-add').onclick = () => openAdd();
 $('btn-add2').onclick = () => doBrowserLogin($('btn-add2'));
 $('btn-autodetect').onclick = () => doAutodetect($('btn-autodetect'));
