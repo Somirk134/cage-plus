@@ -16,7 +16,7 @@
     </div>
     <div class="head-actions">
       <button type="button" class="btn" id="btn-autodetect"><span data-icon="scan"></span>同步浏览器账号</button>
-      <button type="button" class="btn btn-primary" id="btn-add"><span data-icon="plus"></span>添加账号</button>
+      <button type="button" class="btn btn-primary" id="btn-add"><span data-icon="plus"></span>浏览器登录</button>
     </div>
   </header>
 
@@ -49,8 +49,8 @@
     <div class="accounts" id="accounts"></div>
     <div class="empty panel" id="empty" hidden>
       <span class="empty-art" data-icon="users"></span><h3>把第一个账号加入调度</h3>
-      <p>在内置浏览器登录 claude.ai，然后同步当前账号。</p>
-      <button type="button" class="btn btn-primary" id="btn-add2">同步浏览器账号</button>
+      <p>点击下方按钮打开内置浏览器登录 claude.ai，登录后自动识别。</p>
+      <button type="button" class="btn btn-primary" id="btn-add2">浏览器登录</button>
     </div>
     <p class="fineprint usage-explanation">额度百分比来自上游用量接口；“本地”统计只包含经过本调度器的请求。未返回读数时显示“暂无读数”。</p>
   </section>
@@ -79,11 +79,16 @@
 <dialog class="dlg" id="dlg-add" aria-labelledby="add-title">
   <form class="dlg-form" id="form-add">
     <div class="dialog-head"><h2 id="add-title">添加账号</h2><button type="button" class="icon-btn" id="btn-cancel" aria-label="关闭"><span data-icon="close"></span></button></div>
-    <p class="dlg-hint">推荐先在内置浏览器登录，然后使用「同步浏览器账号」。也可以手动填写已有凭据。</p>
-    <label for="f-name">账号名称<input type="text" id="f-name" placeholder="例如 free-1" autocomplete="off" maxlength="64" required /></label>
-    <label for="f-key">sessionKey<input type="password" id="f-key" placeholder="sk-ant-sid02-…" autocomplete="off" spellcheck="false" required /></label>
+    <p class="dlg-hint">推荐使用浏览器登录，无需手动复制任何 token。登录或注册完成后自动识别加入。</p>
+    <button type="button" class="btn btn-primary btn-block" id="btn-browser-login"><span data-icon="scan"></span>打开浏览器登录</button>
+    <div class="dlg-divider"><span>或手动填写凭据</span></div>
+    <details class="manual-collapse">
+      <summary>手动填写 sessionKey</summary>
+      <label for="f-name">账号名称<input type="text" id="f-name" placeholder="例如 free-1" autocomplete="off" maxlength="64" /></label>
+      <label for="f-key">sessionKey<input type="password" id="f-key" placeholder="sk-ant-sid02-…" autocomplete="off" spellcheck="false" /></label>
+    </details>
     <p class="dlg-msg" id="dlg-msg" role="status" aria-live="polite"></p>
-    <div class="dlg-actions"><button type="button" class="btn" id="btn-cancel2">取消</button><button type="submit" class="btn btn-primary" id="btn-submit">校验并添加</button></div>
+    <div class="dlg-actions"><button type="button" class="btn" id="btn-cancel2">关闭</button><button type="submit" class="btn btn-primary" id="btn-submit">校验并添加</button></div>
   </form>
 </dialog>
 <script type="module" src="app.js"></script>

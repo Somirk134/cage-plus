@@ -282,6 +282,17 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
+    name: 'scheduler_open_browser',
+    description: '在内置浏览器打开 claude.ai 登录页，用户登录或注册后即可自动识别账号。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: '要打开的地址，默认 claude.ai 登录页' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
     name: 'scheduler_remove_account',
     description: '从池子里删除一个账号。',
     inputSchema: {
@@ -548,6 +559,18 @@ async function callTool(name, args) {
         content: [{ type: 'text', text: JSON.stringify(r) }],
         structuredContent: r,
       };
+    }
+
+    case 'scheduler_open_browser': {
+      const url = String(args.url || 'https://claude.ai/login').trim();
+      // 只允许打开 claude.ai，避免被用来打开任意站点
+      if (!/^https:\/\/claude\.ai(\/|$)/.test(url)) return errResult('只支持打开 claude.ai 页面');
+      try {
+        execFileSync('/usr/local/bin/cage-open', [url], { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, url }) }], structuredContent: { ok: true, url } };
+      } catch (e) {
+        return errResult(`打开浏览器失败：${e.stderr || e.message}`);
+      }
     }
 
     case 'scheduler_remove_account': {

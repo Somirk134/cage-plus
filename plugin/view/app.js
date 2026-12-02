@@ -69,8 +69,9 @@ window.addEventListener('message', (event) => {
 
 async function callTool(name, args = {}) {
   if (!initialized) {
-    await request('ui/initialize', { protocolVersion: 1 });
+    const init = await request('ui/initialize', { protocolVersion: 1 });
     initialized = true;
+    if (init?.theme) { theme = init.theme; applyTheme(); }
   }
   const r = await request('tools/call', { name, arguments: args });
   if (r?.isError) throw new Error(r.content?.[0]?.text || '工具调用失败');
@@ -85,7 +86,14 @@ function node(tag, cls, text) {
   if (text != null) e.textContent = text;
   return e;
 }
+async function notify(message, tone = 'info') {
+  try { await request('ui/notify', { message, tone }); } catch { /* ignore */ }
+}
 function setNotice(text, kind = 'success') {
+  // 用 Cage 原生通知做 toast，比页内 banner 更醒目
+  const tone = kind === 'error' ? 'error' : 'info';
+  notify(text, tone).catch(() => {});
+  // 保留页内 banner 作为兜底（通知可能被宿主忽略）
   const box = $('notice');
   box.className = `banner ${kind}`;
   box.hidden = !text;
@@ -96,8 +104,10 @@ function setNotice(text, kind = 'success') {
 function setBusy(button, busy, label) {
   if (!button.dataset.html) button.dataset.html = button.innerHTML;
   button.disabled = busy;
+  button.classList.toggle('loading', busy);
   if (busy) {
-    if (label) button.textContent = label;
+    if (label) button.dataset.busyLabel = label;
+    button.innerHTML = `<span class="spinner" aria-hidden="true"></span>${button.dataset.busyLabel || '处理中…'}`;
   } else {
     button.innerHTML = button.dataset.html;
   }
@@ -141,16 +151,28 @@ function applyTheme() {
   const root = document.documentElement;
   const scheme = theme.scheme || theme.colorScheme || theme.variant || 'dark';
   root.dataset.scheme = /light/i.test(scheme) ? 'light' : 'dark';
+  // Cage 传入的 theme token 名：paper/ink/strong/muted/line/chrome/hover/selected/
+  // accent/link/focus/input/button/button-ink/success/danger
   const tokens = theme.tokens || theme;
-  const aliases = {
-    paper: ['paper', 'surface', 'background', '--paper'],
-    ink: ['ink', 'foreground', 'text', '--ink'],
-    line: ['line', 'border', '--line'],
-    chrome: ['chrome', 'surfaceSecondary', 'surface_secondary', '--chrome'],
-    muted: ['muted', 'textMuted', 'text_muted', '--muted'],
-    accent: ['accent', 'primary', '--accent'],
+  const map = {
+    paper: ['paper', 'surface', 'background'],
+    ink: ['ink', 'foreground', 'text'],
+    strong: ['strong'],
+    muted: ['muted', 'textMuted', 'text_muted'],
+    line: ['line', 'border'],
+    chrome: ['chrome', 'surfaceSecondary', 'surface_secondary'],
+    hover: ['hover'],
+    selected: ['selected'],
+    accent: ['accent', 'primary'],
+    link: ['link'],
+    focus: ['focus'],
+    input: ['input'],
+    button: ['button'],
+    'button-ink': ['button-ink', 'buttonInk'],
+    success: ['success'],
+    danger: ['danger'],
   };
-  for (const [css, names] of Object.entries(aliases)) {
+  for (const [css, names] of Object.entries(map)) {
     const value = names.map((name) => tokens[name]).find((v) => typeof v === 'string' && v.length);
     if (value) root.style.setProperty(`--${css}`, value);
   }
@@ -453,14 +475,14 @@ async function doRemove(name) {
   } catch (e) { setNotice(e.message, 'error'); }
 }
 async function doProbe(name, button) {
-  if (button) button.disabled = true;
+  setBusy(button, true, '检查中…');
   try {
     const r = await callTool('scheduler_probe', name ? { name } : {});
     const ok = (r.results || []).filter((x) => x.ok).length;
     setNotice(name ? `${name} 检查完成：${ok ? '连接正常' : (r.results?.[0]?.error || '需要重新登录')}` : `检查完成：${ok}/${(r.results || []).length} 个账号连接正常`, ok === (r.results || []).length ? 'success' : 'error');
     await refresh();
   } catch (e) { setNotice(e.message, 'error'); }
-  finally { if (button) button.disabled = false; }
+  finally { setBusy(button, false); }
 }
 async function doUsage(button) {
   setBusy(button, true, '读取中…');
@@ -480,7 +502,42 @@ async function doAutodetect(button) {
   } catch (e) { setNotice(e.message, 'error'); }
   finally { setBusy(button, false); await refresh(); }
 }
-function openAdd() { $('dlg-add').showModal(); $('f-name').value = ''; $('f-key').value = ''; $('dlg-msg').textContent = ''; $('f-name').focus(); }
+
+// 浏览器登录一键流程：打开内置浏览器 → 轮询自动检测 → 登录后自动加入
+async function doBrowserLogin(button) {
+  if (button) setBusy(button, true, '打开浏览器…');
+  try {
+    const opened = await callTool('scheduler_open_browser', { url: 'https://claude.ai/login' });
+    if (!opened?.ok) throw new Error(opened?.error || '打开浏览器失败');
+  } catch (e) {
+    setNotice(e.message, 'error');
+    if (button) setBusy(button, false);
+    return;
+  }
+  // 轮询自动检测，最多 120 秒（每 3 秒一次）
+  setNotice('已打开浏览器登录页，请在浏览器里登录或注册 claude.ai，登录后自动识别', 'success');
+  const started = Date.now();
+  const timeoutMs = 120000;
+  const tick = async () => {
+    if (Date.now() - started > timeoutMs) {
+      setNotice('未检测到登录，可稍后点「同步浏览器账号」重试', 'error');
+      if (button) setBusy(button, false);
+      return;
+    }
+    try {
+      const r = await callTool('scheduler_autodetect', {});
+      if (r?.ok && r?.name) {
+        setNotice(r.already ? `账号「${r.name}」已在池子里` : `已自动加入账号「${r.name}」`);
+        await refresh();
+        if (button) setBusy(button, false);
+        return;
+      }
+    } catch { /* 未登录或读取失败，继续轮询 */ }
+    setTimeout(tick, 3000);
+  };
+  setTimeout(tick, 3000);
+}
+function openAdd() { $('dlg-add').showModal(); $('f-name').value = ''; $('f-key').value = ''; $('dlg-msg').textContent = ''; $('btn-browser-login').focus(); }
 async function doClearLogs(button) {
   if (!window.confirm('清空最近调用记录和调度事件？账号用量统计会保留。')) return;
   setBusy(button, true, '清理中…');
@@ -521,11 +578,12 @@ function triggerDownload(csv, filename) {
 }
 
 paintIcons();
-$('btn-add').onclick = openAdd;
-$('btn-add2').onclick = () => doAutodetect($('btn-add2'));
+$('btn-add').onclick = () => openAdd();
+$('btn-add2').onclick = () => doBrowserLogin($('btn-add2'));
 $('btn-autodetect').onclick = () => doAutodetect($('btn-autodetect'));
 $('btn-probe').onclick = () => doProbe(null, $('btn-probe'));
 $('btn-usage').onclick = () => doUsage($('btn-usage'));
+$('btn-browser-login').onclick = () => { $('dlg-add').close(); doBrowserLogin(null); };
 $('btn-cancel').onclick = () => $('dlg-add').close();
 $('btn-cancel2').onclick = () => $('dlg-add').close();
 $('btn-clear-logs').onclick = () => doClearLogs($('btn-clear-logs'));
@@ -565,8 +623,9 @@ async function copy(text) {
 
 (async () => {
   try {
-    await request('ui/initialize', { protocolVersion: 1 });
+    const init = await request('ui/initialize', { protocolVersion: 1 });
     initialized = true;
+    if (init?.theme) { theme = init.theme; }
     applyTheme();
     await refresh();
   } catch (e) {
