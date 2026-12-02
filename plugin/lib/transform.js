@@ -129,14 +129,17 @@ function toWebPayload(body, opts = {}) {
   };
 
   // 免费档能用的模型有限；传一个免费档认识的模型名，或者干脆不传让服务端选
-  const model = opts.modelMap?.[body.model] ?? defaultModel;
+  const clientModel = body.model || '';
+  const mapped = opts.modelMap?.[body.model] ?? null;
+  const model = mapped ?? defaultModel;
   if (model) payload.model = model;
 
   if (body.max_tokens) {
     payload.max_tokens_to_sample = Math.min(body.max_tokens, 32000);
   }
 
-  return { payload, model: model || '(服务端默认)' };
+  // model 字段用于日志记录：优先显示映射后的模型，否则显示客户端原始请求的模型
+  return { payload, model: model || clientModel || '(服务端默认)', clientModel: clientModel || null };
 }
 
 /* -------------------------------------------------------------------------- */

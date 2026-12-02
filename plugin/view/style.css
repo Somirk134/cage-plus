@@ -62,6 +62,15 @@ code { font-family: var(--mono); font-size: 12px; }
 .head-actions, .section-actions { flex-wrap: wrap; }
 .version { font: 11px var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 2px 5px; }
 .subtitle { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+
+/* 顶部 Tab 导航 */
+.top-tabs { display: flex; align-items: center; gap: 4px; margin: 6px 0 20px; border-bottom: 1px solid var(--line); }
+.top-tab { display: inline-flex; align-items: center; gap: 7px; padding: 9px 16px 10px; border: 0; background: transparent; color: var(--muted); font-size: 13px; font-weight: 550; border-bottom: 2px solid transparent; margin-bottom: -1px; transition: color .15s, border-color .15s; }
+.top-tab svg { width: 15px; height: 15px; }
+.top-tab:hover { color: var(--ink); }
+.top-tab.active { color: var(--ink); border-bottom-color: var(--accent); }
+.tab-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 6px; border-radius: 10px; background: var(--chrome); color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.top-tab.active .tab-count { background: color-mix(in srgb, var(--accent) 16%, var(--paper)); color: var(--accent); }
 .separator { opacity: .6; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); display: inline-block; flex: none; }
 .dot.ok { background: var(--success); }
@@ -175,6 +184,10 @@ select { color: var(--muted); background: var(--paper); border: 1px solid var(--
 .logs-table tr:hover td { background: color-mix(in srgb, var(--chrome) 48%, var(--paper)); }
 .logs-table .subcell { display: block; font: 10px var(--mono); color: var(--muted); margin-top: 3px; }
 .log-time, .log-duration, .log-tokens { font-variant-numeric: tabular-nums; font-family: var(--mono); font-size: 11px; }
+.tok-in { color: var(--muted); }
+.tok-sep { color: var(--muted); opacity: .55; margin: 0 4px; }
+.tok-out { color: var(--ink); }
+.log-tokens .tok-in, .log-tokens .tok-out { white-space: nowrap; }
 .log-model { color: var(--muted); font-size: 11px; }
 .status-pill { display: inline-flex; align-items: center; gap: 5px; color: var(--success); font-size: 10.5px; }
 .status-pill.error { color: var(--danger); }

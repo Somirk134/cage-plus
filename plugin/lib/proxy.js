@@ -291,7 +291,7 @@ function createServer(cfg, accounts, stateFile) {
     }
 
     const { payload, model } = toWebPayload(effectiveBody, { timezone: cfg.timezone, defaultModel: cfg.defaultModel });
-    request.setModel(payload.model || model);
+    request.setModel(model || payload.model);
     if (compressionInfo) request.setMeta(compressionInfo);
     const wantStream = effectiveBody.stream === true;
     const msgId = 'msg_' + require('node:crypto').randomBytes(12).toString('hex');

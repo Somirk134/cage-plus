@@ -6,6 +6,7 @@ let theme = { scheme: 'dark', tokens: {} };
 let snapshot = null;
 let refreshing = false;
 let activeTab = 'requests';
+let currentPage = 'home';
 let expandedLog = null;
 let noticeTimer = null;
 
@@ -322,6 +323,7 @@ function renderAccounts(data) {
   root.innerHTML = '';
   $('empty').hidden = list.length > 0;
   $('account-count').textContent = String(list.length);
+  $('tab-account-count').textContent = String(list.length);
   const available = list.filter((a) => !a.disabled && ['ready', undefined, null].includes(a.status)).length;
   $('account-summary').textContent = `${available} 个可用 · ${list.filter((a) => a.status === 'cooling').length} 个冷却`;
   list.forEach((a, i) => root.appendChild(createAccountCard(a, i)));
@@ -344,6 +346,7 @@ function renderRequestLogs(recent = []) {
   const statusFilter = $('log-status').value;
   const rows = recent.filter((r) => (!accountFilter || r.account === accountFilter) && (!statusFilter || resultClass(r.status) === statusFilter));
   $('log-count').textContent = String(rows.length);
+  $('tab-log-count').textContent = String(rows.length);
   $('logs-empty').hidden = rows.length > 0;
   $('requests-table').hidden = activeTab !== 'requests';
   $('events-table').hidden = true;
@@ -363,7 +366,9 @@ function renderRequestLogs(recent = []) {
     if (r.statusCode && r.status !== 'success') statusCell.appendChild(node('span', 'subcell', `HTTP ${r.statusCode}`));
     row.appendChild(statusCell);
     const counts = normalizeUsageCounts(r.usage || {});
-    const tokenCell = node('td', 'log-tokens', `${fmtNum(counts.inTokens)} / ${fmtNum(counts.outTokens)}`);
+    // Token 展示：入/出 分开着色，参考 new-api 的 prompt/completion 区分
+    const tokenCell = node('td', 'log-tokens');
+    tokenCell.innerHTML = `<span class="tok-in">入 ${fmtNum(counts.inTokens)}</span><span class="tok-sep">·</span><span class="tok-out">出 ${fmtNum(counts.outTokens)}</span>`;
     row.appendChild(tokenCell);
     const ms = durationMs(r);
     row.appendChild(node('td', 'log-duration', ms == null ? '—' : `${(Number(ms) / 1000).toFixed(2)}s`));
@@ -392,6 +397,7 @@ function renderEvents(events = []) {
   $('log-filters').hidden = true;
   $('logs-empty').hidden = activeTab !== 'events' || events.length > 0;
   $('log-count').textContent = String(events.length);
+  $('tab-log-count').textContent = String(events.length);
   for (const ev of events) {
     const row = node('tr');
     row.appendChild(node('td', 'log-time', formatTime(ev.ts, ev.tsIso)));
@@ -604,9 +610,18 @@ $('btn-export').onclick = exportLogs;
 $('btn-refresh').onclick = refresh;
 $('log-account').onchange = () => { if (activeTab === 'requests') renderRequestLogs(snapshot?.recent || []); };
 $('log-status').onchange = () => { if (activeTab === 'requests') renderRequestLogs(snapshot?.recent || []); };
-document.querySelectorAll('[data-tab]').forEach((tab) => tab.onclick = () => {
-  activeTab = tab.dataset.tab;
-  document.querySelectorAll('[data-tab]').forEach((t) => { t.classList.toggle('active', t === tab); t.setAttribute('aria-selected', String(t === tab)); });
+
+// 页面 Tab 切换（首页/账号列表/调用记录）
+document.querySelectorAll('[data-page]').forEach((tab) => tab.onclick = () => {
+  currentPage = tab.dataset.page;
+  document.querySelectorAll('[data-page]').forEach((t) => { t.classList.toggle('active', t === tab); t.setAttribute('aria-selected', String(t === tab)); });
+  document.querySelectorAll('.page').forEach((p) => { p.hidden = p.dataset.page !== currentPage; });
+});
+
+// 日志子 Tab 切换（请求/调度事件）
+document.querySelectorAll('[data-logtab]').forEach((tab) => tab.onclick = () => {
+  activeTab = tab.dataset.logtab;
+  document.querySelectorAll('[data-logtab]').forEach((t) => { t.classList.toggle('active', t === tab); t.setAttribute('aria-selected', String(t === tab)); });
   if (activeTab === 'requests') renderRequestLogs(snapshot?.recent || []);
   else renderEvents(snapshot?.events || []);
 });
