@@ -1,7 +1,7 @@
 {
   "name": "claude-scheduler",
   "displayName": "Claude 账号调度器",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "把多个 claude.ai 免费账号组成池子，智能健康度调度 + 上下文压缩 + 会话亲和，撞额度自动无感切号，对外提供 Anthropic/OpenAI 双协议接口。",
   "icon": "icon.svg",
   "engines": { "cage": ">=0.2.0" },
