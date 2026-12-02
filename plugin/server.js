@@ -84,6 +84,14 @@ const CFG = {
   circuitWindowSec: 600,   // 异常统计窗口（秒）
   circuitThreshold: 2,     // 窗口内 ≥2 个不同账号异常就熔断
   circuitOpenSec: 900,     // 熔断时长（秒），到期后半开试探
+  // 出口守卫：确保所有流量走隔离环境出口，防止直连泄漏真实 IP（fail closed）
+  egress: {
+    enabled: true,
+    expectedIp: process.env.CLAUDE_SCHEDULER_EXPECTED_IP || null, // 期望出口 IP（空=首次自动学习）
+    checkIntervalMs: 60000,  // 每 60 秒体检一次
+    failThreshold: 3,        // 连续 3 次异常即熔断
+    timeoutMs: 8000,
+  },
 };
 
 /* -------------------------------------------------------------------------- */
@@ -154,6 +162,12 @@ function startProxy() {
       server.listen(candidate, '0.0.0.0');
       pool = inst.pool;
       pool.restore(readJson(STATE_FILE, null));
+      // restore 会替换 pool.state.egress；把恢复值合并回守卫对象并重新挂引用，
+      // 否则守卫状态与持久化状态脱钩（快照永远显示 unknown）。
+      if (inst.egress && pool.state.egress) {
+        Object.assign(inst.egress.state, pool.state.egress);
+        pool.state.egress = inst.egress.state;
+      }
       proxy = { server, port: candidate, recent: inst.recent, getRecent: inst.getRecent, clearLogs: inst.clearLogs };
       log('ok', `HTTP 代理已启动 0.0.0.0:${candidate}`);
       return proxy;
@@ -489,6 +503,30 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'scheduler_reset_circuit',
+    description: '复位账号熔断（清空异常计数），用于误触发后恢复调度。',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_egress_status',
+    description: '查看出口状态：当前出口 IP、期望 IP、是否熔断（防止真实 IP 泄漏）。',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_egress_check',
+    description: '立即体检出口 IP，确认流量仍走隔离出口。',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_egress_trust',
+    description: '人工确认当前出口可信并解除出口熔断（把当前 IP 设为新基线）。',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
 
 /* -------------------------------------------------------------------------- */
@@ -520,7 +558,7 @@ function buildSnapshot() {
     : null;
   const recent = proxy?.getRecent ? proxy.getRecent() : proxy?.recent ? proxy.recent.slice(-300).reverse() : [];
   // recent 必须放在顶层，前端读 data.recent；proxy 里不再重复塞 recent
-  return { ...snap, recent, proxy: proxy ? { port: proxy.port, running: true, error: null } : { running: false, error: proxyError }, connection };
+  return { ...snap, recent, egress: proxy?.egress?.snapshot ? proxy.egress.snapshot() : snap.egress, proxy: proxy ? { port: proxy.port, running: true, error: null } : { running: false, error: proxyError }, connection };
 }
 
 /**
@@ -654,6 +692,30 @@ const cookieRefreshTimer = setInterval(() => {
   }
 }, 10 * 60 * 1000);
 cookieRefreshTimer.unref?.();
+
+// 出口守卫：每 60 秒体检一次出口 IP，异常时 fail closed（不发上游请求）
+const egressTimer = setInterval(async () => {
+  try {
+    if (!proxy?.egress) return;
+    const r = await proxy.egress.check();
+    pool.save();
+    if (!r.ok && r.status === 'tripped') log('error', `出口守卫熔断：${r.reason}`);
+  } catch (e) {
+    log('warn', `出口体检失败：${e.message}`);
+  }
+}, 60 * 1000);
+egressTimer.unref?.();
+setImmediate(async () => {
+  try {
+    if (!proxy?.egress) return;
+    const r = await proxy.egress.check();
+    pool.save();
+    if (r.ok) log('ok', `出口体检通过，出口 IP = ${r.ip}`);
+    else log('warn', `出口体检未通过：${r.reason || r.status}`);
+  } catch (e) {
+    log('warn', `首次出口体检失败：${e.message}`);
+  }
+});
 
 /**
  * 用量探测：发一条最小的 "Hi" 消息，从响应里的 message_limit 事件解析用量读数。
@@ -828,7 +890,10 @@ async function callTool(name, args) {
       if (!/^https:\/\/claude\.ai(\/|$)/.test(url)) return errResult('只支持打开 claude.ai 页面');
       try {
         execFileSync('/usr/local/bin/cage-open', [url], { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
-        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, url }) }], structuredContent: { ok: true, url } };
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, url }) }],
+          structuredContent: { ok: true, url },
+        };
       } catch (e) {
         return errResult(`打开浏览器失败：${e.stderr || e.message}`);
       }
@@ -911,12 +976,45 @@ async function callTool(name, args) {
         }
       }
       saveAccounts(accounts);
+      // 全部账号检查通过 → 自动复位账号熔断（消除误触发）
+      const allOk = results.every((item) => item.ok);
+      if (allOk && results.length) pool.resetCircuit('账号检查全部通过，自动复位');
       pool.saveNow();
-      const result = { ok: results.every((item) => item.ok), results };
+      const result = { ok: allOk, results };
       return {
         content: [{ type: 'text', text: JSON.stringify(result) }],
         structuredContent: result,
       };
+    }
+
+    case 'scheduler_reset_circuit': {
+      const snap = pool.resetCircuit('手动复位');
+      log('ok', '账号熔断已手动复位');
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, circuit: snap }) }], structuredContent: { ok: true, circuit: snap } };
+    }
+
+    case 'scheduler_egress_status': {
+      const snap = proxy?.egress?.snapshot ? proxy.egress.snapshot() : (pool?.state?.egress || { status: 'unknown' });
+      return { content: [{ type: 'text', text: JSON.stringify(snap) }], structuredContent: snap };
+    }
+
+    case 'scheduler_egress_check': {
+      if (!proxy?.egress) return errResult('代理未启动，无法体检出口');
+      const r = await proxy.egress.check().catch((error) => ({ ok: false, error: error.message }));
+      pool.save();
+      const snap = proxy.egress.snapshot();
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ok: Boolean(r.ok), result: r, egress: snap }) }],
+        structuredContent: { ok: Boolean(r.ok), result: r, egress: snap },
+      };
+    }
+
+    case 'scheduler_egress_trust': {
+      if (!proxy?.egress) return errResult('代理未启动');
+      const snap = proxy.egress.trustCurrentEgress();
+      pool.save();
+      log('ok', `人工确认出口可信，基线 IP = ${snap.expectedIp || '未记录'}`);
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, egress: snap }) }], structuredContent: { ok: true, egress: snap } };
     }
 
     case 'scheduler_revive': {

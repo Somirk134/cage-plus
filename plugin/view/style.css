@@ -156,6 +156,19 @@ code { font-family: var(--mono); font-size: 12px; }
 .quick-btn small { font-size: 10px; color: var(--muted); line-height: 1.4; }
 .small-pad { padding: 14px 0; font-size: 12px; }
 .btn-text.small { padding: 4px 9px; font-size: 11px; }
+
+/* 健康度构成明细 */
+.health-factors { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.health-factor { font-size: 9.5px; color: var(--warning); background: color-mix(in srgb, var(--warning) 12%, var(--paper)); border: 1px solid color-mix(in srgb, var(--warning) 30%, var(--line)); border-radius: 4px; padding: 1px 5px; }
+.health-score.good { color: var(--success); }
+.health-score.fair { color: var(--warning); }
+.health-score.poor { color: var(--danger); }
+.health-score.off, .health-score.unknown { color: var(--muted); }
+/* 左列里的接入配置 */
+.home-col .connection { margin-top: 0; margin-bottom: 0; }
+.home-col .connection summary { padding: 12px 14px; }
+.home-col .connection-body { padding: 0 14px 14px; }
+
 @media (max-width: 900px) { .home-grid { grid-template-columns: minmax(0, 1fr); } }
 .panel { border: 1px solid var(--line); border-radius: var(--radius); }
 .connection { margin-bottom: 28px; }

@@ -56,6 +56,17 @@
           <div class="home-card-head"><h2 id="health-title"><span data-icon="activity"></span>账号健康概览</h2><span class="muted" id="health-summary"></span></div>
           <div class="health-list" id="health-list"></div>
         </section>
+
+        <details class="connection panel" id="conn" hidden>
+      <summary><span class="section-title"><span data-icon="link"></span>接入配置</span><code id="conn-base">—</code><span class="summary-hint">展开配置</span></summary>
+      <div class="connection-body">
+        <p class="muted">接口运行在 Cage 内，浏览器登录、请求转发与调度使用同一环境。</p>
+        <div class="conn-row"><span class="conn-label">Anthropic</span><code id="conn-anthropic">—</code><button type="button" class="icon-btn" id="btn-copy-anthropic" aria-label="复制 Anthropic 地址"><span data-icon="copy"></span></button></div>
+        <div class="conn-row"><span class="conn-label">OpenAI</span><code id="conn-openai">—</code><button type="button" class="icon-btn" id="btn-copy-openai" aria-label="复制 OpenAI 地址"><span data-icon="copy"></span></button></div>
+        <div class="conn-row"><span class="conn-label">Shell 环境变量</span><code id="conn-env">—</code><button type="button" class="icon-btn" id="btn-copy-env" aria-label="复制环境变量"><span data-icon="copy"></span></button></div>
+        <p class="fineprint">本地接入默认免密；工具若要求 API Key，可填写占位值 <code>pool</code>。</p>
+      </div>
+        </details>
       </div>
 
       <!-- 右：最近请求 + 快捷操作 -->
@@ -77,16 +88,7 @@
       </div>
     </div>
 
-    <details class="connection panel" id="conn" hidden>
-      <summary><span class="section-title"><span data-icon="link"></span>接入配置</span><code id="conn-base">—</code><span class="summary-hint">展开配置</span></summary>
-      <div class="connection-body">
-        <p class="muted">接口运行在 Cage 内，浏览器登录、请求转发与调度使用同一环境。</p>
-        <div class="conn-row"><span class="conn-label">Anthropic</span><code id="conn-anthropic">—</code><button type="button" class="icon-btn" id="btn-copy-anthropic" aria-label="复制 Anthropic 地址"><span data-icon="copy"></span></button></div>
-        <div class="conn-row"><span class="conn-label">OpenAI</span><code id="conn-openai">—</code><button type="button" class="icon-btn" id="btn-copy-openai" aria-label="复制 OpenAI 地址"><span data-icon="copy"></span></button></div>
-        <div class="conn-row"><span class="conn-label">Shell 环境变量</span><code id="conn-env">—</code><button type="button" class="icon-btn" id="btn-copy-env" aria-label="复制环境变量"><span data-icon="copy"></span></button></div>
-        <p class="fineprint">本地接入默认免密；工具若要求 API Key，可填写占位值 <code>pool</code>。</p>
-      </div>
-    </details>
+
   </section>
 
   <!-- 账号列表 -->

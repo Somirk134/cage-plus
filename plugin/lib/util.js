@@ -124,6 +124,52 @@ function maskToken(t) {
   return `${s.slice(0, 12)}...${s.slice(-4)}`;
 }
 
+
+/**
+ * 把原始错误翻译成可读的中文说明（供日志/前端展示）。
+ * 原始值仍保留在 error 字段，便于排查；errorText 只用于展示。
+ */
+function friendlyError(raw) {
+  if (!raw) return '';
+  const t = String(raw);
+  const low = t.toLowerCase();
+
+  // 网络 / 出口类
+  if (/enotfound|eai_again|getaddrinfo/.test(low)) return '域名解析失败（网络出口异常）';
+  if (/econnrefused|connection refused/.test(low)) return '连接被拒绝（出口不通）';
+  if (/econnreset|socket hang up|connection reset/.test(low)) return '连接被重置';
+  if (/etimedout|timed out|timeout|超时/.test(low)) return '连接超时';
+  if (/network|unreachable|ehostunreach/.test(low)) return '网络不可达';
+  if (/certificate|tls|ssl/.test(low)) return 'TLS 握手失败';
+
+  // 调度 / 守卫
+  if (t === 'circuit_open') return '账号熔断中（疑似封禁，已暂停调度）';
+  if (t === 'egress_blocked') return '出口熔断中（已停止请求以防 IP 泄漏）';
+  if (t === 'no_available_accounts') return '没有可用账号';
+  if (t === 'client_closed') return '客户端提前断开';
+  if (t === 'upstream_incomplete') return '上游响应不完整（流中断）';
+  if (t === 'upstream_closed' || t === 'upstream_aborted') return '上游连接中断';
+  if (t === 'invalid_json') return '请求体不是合法 JSON';
+
+  // 账号 / 上游
+  if (t === 'rate_limited') return '账号额度限流';
+  if (t === 'invalid_cookie') return '登录凭据失效（需重新登录）';
+  if (t === 'banned') return '账号疑似被封禁';
+  if (t === 'bad_request') return '请求被上游拒绝（400）';
+  if (t === 'overloaded') return '上游繁忙（503/529）';
+  if (/missing sessionkey|no sessionkey|401/.test(low)) return '未登录或凭据失效';
+
+  // HTTP 状态
+  const m = /^upstream_http_(\d+)$/.exec(t);
+  if (m) return `上游返回 HTTP ${m[1]}`;
+
+  // 已经包含中文的直接返回
+  if (/[\u4e00-\u9fff]/.test(t)) return t;
+
+  // 兜底：截断原文
+  return t.length > 80 ? t.slice(0, 80) + '…' : t;
+}
+
 module.exports = {
   nowSec,
   clamp01,
@@ -139,4 +185,5 @@ module.exports = {
   padStart,
   maskToken,
   ts,
+  friendlyError,
 };

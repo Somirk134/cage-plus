@@ -367,6 +367,7 @@ function renderRequestLogs(recent = []) {
     const statusCell = node('td');
     statusCell.appendChild(node('span', `status-pill ${statusClass}`, label));
     if (r.statusCode && r.status !== 'success') statusCell.appendChild(node('span', 'subcell', `HTTP ${r.statusCode}`));
+    else if (r.status !== 'success' && r.errorText) statusCell.appendChild(node('span', 'subcell', r.errorText));
     row.appendChild(statusCell);
     const counts = normalizeUsageCounts(r.usage || {});
     // Token 展示：入/出 分开着色，参考 new-api 的 prompt/completion 区分
@@ -387,7 +388,7 @@ function renderRequestLogs(recent = []) {
     if (r.error && expandedLog === logKey(r)) {
       const detailRow = node('tr', 'log-detail');
       const cell = node('td'); cell.colSpan = 7;
-      const pre = node('pre', '', r.error);
+      const pre = node('pre', '', r.errorText || r.error);
       cell.appendChild(pre); detailRow.appendChild(cell); tbody.appendChild(detailRow);
     }
   });
@@ -466,6 +467,17 @@ function renderHealthList(accounts) {
       bars.appendChild(wrap);
     }
     left.appendChild(bars);
+    // 健康度构成明细（可解释，不再"瞎算"）
+    const health = a.health || {};
+    const factors = Array.isArray(health.factors) ? health.factors : [];
+    if (factors.length) {
+      const fac = node('div', 'health-factors');
+      for (const f of factors) {
+        const chip = node('span', 'health-factor', `${f.delta} ${f.label}`);
+        fac.appendChild(chip);
+      }
+      left.appendChild(fac);
+    }
     row.appendChild(left);
     const right = node('div', 'health-right');
     const [label, status] = accountStatus(a);
@@ -473,7 +485,13 @@ function renderHealthList(accounts) {
     badge.appendChild(node('i', 'dot'));
     badge.appendChild(document.createTextNode(label));
     right.appendChild(badge);
-    right.appendChild(node('span', 'health-score', `健康 ${Math.round(a.healthScore ?? 0)}`));
+    const score = Math.round(a.healthScore ?? 0);
+    const gradeText = health.gradeText || (score >= 85 ? '健康' : score >= 60 ? '一般' : '较差');
+    const scoreEl = node('span', `health-score ${health.grade || ''}`, `健康 ${score} · ${gradeText}`);
+    scoreEl.title = factors.length
+      ? `健康度 = 100 ${factors.map((f) => `${f.delta >= 0 ? '+' : ''}${f.delta}（${f.label}）`).join(' ')} = ${score}`
+      : `健康度 100（无扣分项）`;
+    right.appendChild(scoreEl);
     row.appendChild(right);
     root.appendChild(row);
   }

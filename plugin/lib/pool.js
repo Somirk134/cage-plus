@@ -34,6 +34,7 @@ class Pool {
       recent: [],
       usageEvents: [],
       circuit: { status: 'closed', openedAt: 0, anomalyCount: 0, windowStart: 0, anomalyAccounts: [] },
+      egress: { status: 'unknown', lastIp: null, expectedIp: null, lastCheckAt: 0, failStreak: 0, trippedAt: 0, reason: null, history: [] },
       stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 },
     };
     this.sticky = new Map(); // stickyKey -> accountName，同一会话钉在同一账号，保 prompt cache
@@ -73,6 +74,10 @@ class Pool {
     if (saved.circuit && typeof saved.circuit === 'object') {
       this.state.circuit = { ...this.state.circuit, ...saved.circuit };
       this.state.circuit.anomalyAccounts = Array.isArray(saved.circuit.anomalyAccounts) ? saved.circuit.anomalyAccounts.slice() : [];
+    }
+    if (saved.egress && typeof saved.egress === 'object') {
+      this.state.egress = { ...this.state.egress, ...saved.egress };
+      if (!Array.isArray(this.state.egress.history)) this.state.egress.history = [];
     }
   }
 
@@ -227,11 +232,14 @@ class Pool {
         list.sort((x, y) => lastUsed(x.name) - lastUsed(y.name));
         break;
       default: {
-        // default：健康度评分，同分轮询
+        // default：健康度优先，其次优先级（数字小优先），最后轮询
         list.sort((x, y) => {
           const sx = this.healthScore(x.name);
           const sy = this.healthScore(y.name);
           if (sx !== sy) return sy - sx;
+          const px = priority(x);
+          const py = priority(y);
+          if (px !== py) return px - py;
           return lastUsed(x.name) - lastUsed(y.name);
         });
       }
@@ -355,6 +363,20 @@ class Pool {
     return false;
   }
 
+  /** 手动/自动复位账号熔断（清空异常窗口与计数） */
+  resetCircuit(reason = '手动复位') {
+    const c = this.state.circuit;
+    const wasOpen = c.status !== 'closed';
+    c.status = 'closed';
+    c.openedAt = 0;
+    c.anomalyCount = 0;
+    c.windowStart = 0;
+    c.anomalyAccounts = [];
+    if (wasOpen) this._event('circuit', '复位', reason);
+    this.save();
+    return this.circuitSnapshot();
+  }
+
   /** 熔断状态快照（供前端展示） */
   circuitSnapshot() {
     const c = this.state.circuit;
@@ -369,26 +391,83 @@ class Pool {
   }
 
   /**
-   * 账号健康度评分（越高越优先）。综合：优先级、上游 5h 用量、连续失败。
+   * 账号健康度（0-100），完全由可解释的账号级信号计算：
+   *   - 5h 上游用量（越高越不健康）
+   *   - 近 5h 限流率
+   *   - 连续失败次数（仅账号级错误，网络错误不计）
+   *   - 冷却 / 失效状态
+   * 优先级不参与健康度计算（它是独立的调度偏好）。
+   * @returns {{score:number, grade:string, gradeText:string, factors:Array<{label:string,delta:number}>}}
    */
-  healthScore(name) {
+  healthDetail(name) {
     const a = this.account(name);
+    if (!a) return { score: 0, grade: 'unknown', gradeText: '未知', factors: [] };
     const i = this.info(name);
-    if (!a) return -1000;
+    const st = this.status(name);
+
+    if (st === 'dead') {
+      return { score: 0, grade: 'bad', gradeText: '不可用', factors: [{ label: '凭据失效', delta: -100 }] };
+    }
+    if (a.disabled) {
+      return { score: 0, grade: 'off', gradeText: '已停用', factors: [{ label: '账号已停用', delta: -100 }] };
+    }
+
     let score = 100;
-    // 优先级：越低越优先（默认 100），换算成加分
-    score += 100 - (a.priority ?? 100);
-    // 上游用量：越接近满越低
+    const factors = [];
+
+    // 1) 上游 5h 用量
     const pct = this.fiveHourPercent(name);
     if (pct != null) {
-      if (pct >= 95) score -= 40;
-      else if (pct >= 80) score -= 20;
-      else if (pct >= 60) score -= 6;
-      else if (pct >= 40) score -= 2;
+      let delta = 0;
+      if (pct >= 95) delta = -45;
+      else if (pct >= 80) delta = -25;
+      else if (pct >= 60) delta = -10;
+      else if (pct >= 40) delta = -3;
+      if (delta) {
+        score += delta;
+        factors.push({ label: `5h 已用 ${Math.round(pct)}%`, delta });
+      }
     }
-    // 连续失败惩罚
-    score -= (i.failStreak || 0) * 12;
-    return score;
+
+    // 2) 近 5h 限流率（至少 3 次请求才有统计意义）
+    const usage = this.usage(name);
+    const total = usage.window5h.observedRequests || 0;
+    const limited = usage.window5h.rateLimited || 0;
+    if (total >= 3) {
+      const rate = limited / total;
+      if (rate > 0.5) {
+        score -= 30;
+        factors.push({ label: `近 5h 限流率 ${Math.round(rate * 100)}%`, delta: -30 });
+      } else if (rate > 0.2) {
+        score -= 12;
+        factors.push({ label: `近 5h 限流率 ${Math.round(rate * 100)}%`, delta: -12 });
+      }
+    }
+
+    // 3) 连续失败（只统计账号级失败，网络错误不会累加）
+    const streak = i.failStreak || 0;
+    if (streak > 0) {
+      const delta = -Math.min(streak * 10, 30);
+      score += delta;
+      factors.push({ label: `连续失败 ${streak} 次`, delta });
+    }
+
+    // 4) 冷却中
+    if (st === 'cooling') {
+      const sec = i.cooldownUntil ? Math.max(0, i.cooldownUntil - nowSec()) : 0;
+      score -= 25;
+      factors.push({ label: `冷却中（剩 ${Math.round(sec / 60)} 分）`, delta: -25 });
+    }
+
+    score = Math.max(0, Math.min(100, Math.round(score)));
+    const grade = score >= 85 ? 'good' : score >= 60 ? 'fair' : 'poor';
+    const gradeText = score >= 85 ? '健康' : score >= 60 ? '一般' : '较差';
+    return { score, grade, gradeText, factors };
+  }
+
+  /** 兼容旧调用：只返回分数 */
+  healthScore(name) {
+    return this.healthDetail(name).score;
   }
 
   /** 上游 5h 用量百分比（没有读数返回 null） */
@@ -594,6 +673,7 @@ class Pool {
           status: st,
           active: a.name === active,
           healthScore: this.healthScore(a.name),
+          health: this.healthDetail(a.name),
           fiveHourPercent: this.fiveHourPercent(a.name),
           requestCount: i.requestCount || 0,
           limitedCount: i.limitedCount || 0,
@@ -608,6 +688,7 @@ class Pool {
       }),
       events: this.state.events.slice(-30).reverse(),
       circuit: this.circuitSnapshot(),
+      egress: this.state.egress,
     };
   }
 }

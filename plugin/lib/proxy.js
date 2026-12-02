@@ -3,12 +3,13 @@
 const http = require('node:http');
 const { URL } = require('node:url');
 
-const { log, sleep, nowSec, humanDuration, writeJsonAtomic } = require('./util');
+const { log, sleep, nowSec, humanDuration, writeJsonAtomic, friendlyError } = require('./util');
 const cw = require('./claude-web');
 const { toWebPayload, WebStreamParser, sse, messageStart, estimateTokens, systemToText, flattenContent } = require('./transform');
 const { Pool } = require('./pool');
 const { normalizeUsagePayload } = require('./usage');
 const { ContextCompressor } = require('./context');
+const { EgressGuard } = require('./egress');
 const oai = require('./oai');
 
 const MAX_BODY = 64 * 1024 * 1024;
@@ -63,6 +64,16 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
 
   const pool = new Pool(cfg, accounts, stateFile);
   const recent = pool.state.recent;
+
+  // 出口守卫：防止请求绕过代理直连、泄漏真实 IP（fail closed）
+  const egress = new EgressGuard(cfg.egress || {}, pool.state.egress || {});
+  // 让守卫状态的变更直接反映到持久化状态（否则快照读到旧值）
+  pool.state.egress = egress.state;
+  function noteEgressFailure(reason) {
+    const status = egress.noteNetworkFailure(typeof reason === 'string' ? reason : String(reason || 'unknown'));
+    if (status === 'tripped') log('error', `出口守卫熔断：${egress.state.reason}`);
+    pool.save();
+  }
 
   // 完整 cookie（含 Cloudflare cf_clearance）—— 只带 sessionKey 会被 Cloudflare 拦
   const cookieOpts = (acc) => (acc && acc.cookieHeader ? { cookieHeader: acc.cookieHeader } : {});
@@ -171,6 +182,7 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
       usageEstimated: rec.usageEstimated !== false,
       model: rec.model || null,
       error: rec.error ? String(rec.error).slice(0, 1000) : null,
+      errorText: rec.error ? friendlyError(rec.error) : null,
     };
     recent.push(entry);
     if (recent.length > 300) recent.splice(0, recent.length - 300);
@@ -304,6 +316,24 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
       .digest('hex')
       .slice(0, 16);
 
+    // 出口守卫（fail closed）：出口不可信时绝不发上游请求，宁可不可用也不泄漏真实 IP
+    if (egress.dueForCheck()) {
+      try { await egress.check(); } catch { /* 探测失败由 failStreak 处理 */ }
+      pool.save();
+    }
+    const egressState = egress.allowsRequest();
+    if (!egressState.allowed) {
+      pool.state.stats.rejects++;
+      request.finish('error', 'egress_blocked', { httpStatus: 503 });
+      return sendJson(res, 503, {
+        type: 'error',
+        error: {
+          type: 'egress_blocked',
+          message: `claude-pool: 出口不可信，已停止上游请求以防真实 IP 泄漏（${egressState.reason || egressState.status}）`,
+        },
+      }, { 'retry-after': '30' });
+    }
+
     // 熔断检查：疑似封禁异常触发的熔断打开时，暂停所有调度，防止连坐
     const circuit = pool.circuitAllows();
     if (!circuit.allowed) {
@@ -379,10 +409,14 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
           pool.noteAnomaly(account, conv.kind);
         } else if (conv.kind === 'overloaded') {
           pool.info(account).failStreak = (pool.info(account).failStreak || 0) + 1;
-        } else {
-          // 其他异常（400 等）：不标 dead，但纳入熔断观察
+        } else if (conv.kind === 'bad_request') {
+          // 400：请求级拒绝，纳入熔断观察（可能是账号被限制）
           pool.info(account).failStreak = (pool.info(account).failStreak || 0) + 1;
-          pool.noteAnomaly(account, conv.kind || 'create_failed');
+          pool.noteAnomaly(account, conv.kind);
+        } else {
+          // unknown（DNS/连接/超时等环境类错误）：不扣账号健康分、不计账号熔断，
+          // 交给出口守卫判定（连续异常则 fail closed，防真实 IP 泄漏）。
+          noteEgressFailure(conv.error || conv.kind || 'unknown');
         }
 
         const next = pool.pick({ exclude: tried });
@@ -455,10 +489,14 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
           pool.noteAnomaly(account, kind);
         } else if (kind === 'overloaded') {
           pool.info(account).failStreak = (pool.info(account).failStreak || 0) + 1;
-        } else {
-          // 其他异常（400 等）：不标 dead，但纳入熔断观察
+        } else if (kind === 'bad_request') {
+          // 400：请求级拒绝，纳入账号熔断观察（可能是账号被限制）
           pool.info(account).failStreak = (pool.info(account).failStreak || 0) + 1;
           pool.noteAnomaly(account, kind);
+        } else {
+          // unknown：网络/环境类错误，不扣账号健康分、不计账号熔断，
+          // 由出口守卫单独判定是否 fail closed（防真实 IP 泄漏）。
+          noteEgressFailure(kind);
         }
 
         const next = pool.pick({ exclude: tried });
@@ -725,6 +763,19 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
         if (name) pool.revive(name);
         return sendJson(res, 200, { ok: true });
       }
+      if (path === '/pool/egress' && req.method === 'GET') {
+        return sendJson(res, 200, egress.snapshot());
+      }
+      if (path === '/pool/egress/check' && req.method === 'POST') {
+        const r = await egress.check().catch((error) => ({ ok: false, error: error.message }));
+        pool.save();
+        return sendJson(res, 200, { ok: Boolean(r.ok), result: r, egress: egress.snapshot() });
+      }
+      if (path === '/pool/egress/trust' && req.method === 'POST') {
+        const snap = egress.trustCurrentEgress();
+        pool.save();
+        return sendJson(res, 200, { ok: true, egress: snap });
+      }
       if (path === '/pool/probe' && req.method === 'POST') {
         const results = [];
         for (const a of accounts) {
@@ -744,7 +795,9 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
         if (accountsFile) {
           try { writeJsonAtomic(accountsFile, { accounts }); } catch { /* 保存失败不影响返回 */ }
         }
-        return sendJson(res, 200, { ok: true, results });
+        // 全部通过 → 自动复位账号熔断（消除误触发）
+        if (results.length && results.every((r) => r.ok)) pool.resetCircuit('账号检查全部通过，自动复位');
+        return sendJson(res, 200, { ok: true, results, circuit: pool.circuitSnapshot() });
       }
       if (path === '/favicon.ico' || path === '/robots.txt') {
         res.writeHead(204).end();
@@ -823,7 +876,7 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
   });
 
   server.keepAliveTimeout = 120000;
-  return { server, pool, recent, getRecent, clearLogs };
+  return { server, pool, recent, getRecent, clearLogs, egress };
 }
 
 module.exports = { createServer };
