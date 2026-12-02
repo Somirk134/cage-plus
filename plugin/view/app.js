@@ -409,6 +409,19 @@ function render(data) {
   if (data.proxy?.error && !conn) $('conn-error-text').textContent = `代理未启动：${data.proxy.error}`;
   $('proxy-dot').classList.toggle('ok', Boolean(conn));
   $('proxy-dot').classList.toggle('bad', !conn);
+
+  // 熔断状态展示
+  const circuit = data.circuit || {};
+  const circuitBanner = $('circuit-banner');
+  if (circuit.status === 'open') {
+    circuitBanner.hidden = false;
+    $('circuit-text').textContent = `检测到 ${circuit.anomalyCount || '多'} 个账号疑似封禁，已熔断暂停调度 ${dur(circuit.retryIn || 0)}，保护其余账号`;
+  } else if (circuit.status === 'half_open') {
+    circuitBanner.hidden = false;
+    $('circuit-text').textContent = '熔断到期，正在试探性恢复（半开状态）';
+  } else {
+    circuitBanner.hidden = true;
+  }
   $('proxy-label').textContent = conn ? `代理运行中 · 端口 ${conn.port || new URL(conn.base_url).port}` : '代理未启动';
   if (conn) {
     $('conn-base').textContent = conn.base_url || '—';

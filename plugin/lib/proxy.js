@@ -304,6 +304,20 @@ function createServer(cfg, accounts, stateFile) {
       .digest('hex')
       .slice(0, 16);
 
+    // 熔断检查：疑似封禁异常触发的熔断打开时，暂停所有调度，防止连坐
+    const circuit = pool.circuitAllows();
+    if (!circuit.allowed) {
+      pool.state.stats.rejects++;
+      request.finish('error', 'circuit_open', { httpStatus: 503 });
+      return sendJson(res, 503, {
+        type: 'error',
+        error: {
+          type: 'circuit_open',
+          message: `claude-pool: 检测到账号疑似封禁，已熔断暂停调度 ${humanDuration(circuit.retryIn || 60)}，保护其余账号`,
+        },
+      }, { 'retry-after': String(circuit.retryIn || 60) });
+    }
+
     let account = pool.pick({ sticky: stickyKey });
     if (!account) {
       pool.state.stats.rejects++;
@@ -355,13 +369,20 @@ function createServer(cfg, accounts, stateFile) {
         updateQuota(account, conv.error);
         request.finishAttempt(conv.kind === 'rate_limited' ? 'rate_limited' : 'error', conv.error || conv.kind || 'create_failed', { httpStatus: conv.status || 0 });
         if (conv.kind === 'rate_limited') {
+          // 正常限流：只冷却单账号，不触发熔断
           pool.unbindSticky(stickyKey, account);
           pool.noteRateLimited(account, cooldownFor(account, {}, conv.error), 'rate_limited');
         } else if (conv.kind === 'invalid_cookie' || conv.kind === 'banned') {
+          // 疑似封禁/凭据失效：标记 dead + 触发熔断观察，防连坐
           pool.unbindSticky(stickyKey, account);
           pool.noteDead(account, conv.kind);
-        } else {
+          pool.noteAnomaly(account, conv.kind);
+        } else if (conv.kind === 'overloaded') {
           pool.info(account).failStreak = (pool.info(account).failStreak || 0) + 1;
+        } else {
+          // 其他异常（400 等）：不标 dead，但纳入熔断观察
+          pool.info(account).failStreak = (pool.info(account).failStreak || 0) + 1;
+          pool.noteAnomaly(account, conv.kind || 'create_failed');
         }
 
         const next = pool.pick({ exclude: tried });
@@ -424,13 +445,20 @@ function createServer(cfg, accounts, stateFile) {
         if (request.done) return;
 
         if (kind === 'rate_limited') {
+          // 正常限流：只冷却单账号，不触发熔断
           pool.unbindSticky(stickyKey, account);
           pool.noteRateLimited(account, cooldownFor(account, upstream.headers, errText), 'rate_limited');
         } else if (kind === 'invalid_cookie' || kind === 'banned') {
+          // 疑似封禁/凭据失效：标记 dead + 触发熔断观察，防连坐
           pool.unbindSticky(stickyKey, account);
           pool.noteDead(account, kind);
-        } else {
+          pool.noteAnomaly(account, kind);
+        } else if (kind === 'overloaded') {
           pool.info(account).failStreak = (pool.info(account).failStreak || 0) + 1;
+        } else {
+          // 其他异常（400 等）：不标 dead，但纳入熔断观察
+          pool.info(account).failStreak = (pool.info(account).failStreak || 0) + 1;
+          pool.noteAnomaly(account, kind);
         }
 
         const next = pool.pick({ exclude: tried });
@@ -512,7 +540,11 @@ function createServer(cfg, accounts, stateFile) {
         if (settled) return;
         settled = true;
         updateUsage();
-        if (status === 'success') pool.noteOk(account);
+        if (status === 'success') {
+          pool.noteOk(account);
+          // 半开试探成功 → 熔断恢复
+          pool.noteCircuitSuccess();
+        }
         request.finish(status, error, { httpStatus: status === 'rate_limited' ? 429 : status === 'success' ? 200 : 502 });
         cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid, cookieOpts(acc));
         resolve();

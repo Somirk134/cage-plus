@@ -79,6 +79,11 @@ const CFG = {
     minMessagesToCompress: 12,
     maxSummaryInputTokens: 8000,
   },
+  // 账号异常熔断：区分正常限流(429)与疑似封禁(401/403/400)，
+  // 封禁类异常在窗口内累积到阈值就熔断，暂停所有调度，防止连坐封禁
+  circuitWindowSec: 600,   // 异常统计窗口（秒）
+  circuitThreshold: 2,     // 窗口内 ≥2 个不同账号异常就熔断
+  circuitOpenSec: 900,     // 熔断时长（秒），到期后半开试探
 };
 
 /* -------------------------------------------------------------------------- */
@@ -499,6 +504,18 @@ setImmediate(async () => {
     else log('warn', `启动自动检测未命中：${r.error || '无账号'}`);
   } catch (e) {
     log('warn', `启动自动检测异常：${e.message}`);
+  }
+});
+
+// 启动预热：对已入池账号各 GET 一次 /new，建立浏览器式会话，降低风控。失败无害。
+setImmediate(async () => {
+  await new Promise((resolve) => setTimeout(resolve, 2000)); // 等 autodetect 先跑
+  for (const a of accounts.filter((x) => !x.disabled)) {
+    try {
+      await cw.warmup(a.sessionKey, a.cookieHeader ? { cookieHeader: a.cookieHeader } : {});
+    } catch {
+      /* ignore */
+    }
   }
 });
 

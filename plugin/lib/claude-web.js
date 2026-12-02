@@ -21,6 +21,20 @@ const CHROME_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+// 网页版 claude.ai 客户端指纹头（参考 claude2api 等反代的 headers 集合）
+const WEB_CLIENT_SHA = '882d9a7d43eced6a100e636e1dfdebc55764bd78';
+const WEB_CLIENT_VERSION = '1.0.0';
+
+/** 用 sessionKey 确定性生成一个稳定 uuid5，保证同账号每次请求的设备/匿名 id 一致 */
+function stableUuid(seed) {
+  const crypto = require('node:crypto');
+  const h = crypto.createHash('sha1').update(String(seed || 'claude-web')).digest();
+  h[6] = (h[6] & 0x0f) | 0x50; // version 5
+  h[8] = (h[8] & 0x3f) | 0x80; // variant
+  const hex = h.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 const HARDCODED_BASE = 'https://claude.ai';
 
 // 可在运行时改（测试指向 mock，或走自建反代）
@@ -45,6 +59,8 @@ function setHeaderProfile({ userAgent, acceptLanguage } = {}) {
 function baseHeaders(sessionKey, extra = {}) {
   const { cookieHeader, ...rest } = extra || {};
   const cookie = cookieHeader || `sessionKey=${sessionKey}`;
+  const seed = sessionKey || cookie;
+  const deviceId = stableUuid(seed);
   return {
     'user-agent': HEADER_PROFILE.userAgent,
     'accept-language': HEADER_PROFILE.acceptLanguage,
@@ -54,6 +70,12 @@ function baseHeaders(sessionKey, extra = {}) {
     referer: `${DEFAULT_BASE}/new`,
     cookie,
     'accept-encoding': 'identity',
+    // 网页版客户端指纹头，让请求看起来像 claude.ai 网页前端发出的
+    'anthropic-client-platform': 'web_claude_ai',
+    'anthropic-client-version': WEB_CLIENT_VERSION,
+    'anthropic-client-sha': WEB_CLIENT_SHA,
+    'anthropic-anonymous-id': `claudeai.v1.${deviceId}`,
+    'anthropic-device-id': deviceId,
     ...rest,
   };
 }
@@ -142,7 +164,7 @@ function requestStream(opts) {
 
 /**
  * 把 HTTP 状态 + 响应体翻译成调度器能用的信号。
- * @returns {'rate_limited'|'invalid_cookie'|'banned'|'overloaded'|'unknown'}
+ * @returns {'rate_limited'|'invalid_cookie'|'banned'|'overloaded'|'bad_request'|'unknown'}
  */
 function classifyError(status, bodyText) {
   const t = (bodyText || '').toLowerCase();
@@ -150,12 +172,14 @@ function classifyError(status, bodyText) {
   if (status === 429) return 'rate_limited';
   if (status === 401) return 'invalid_cookie';
   if (status === 403) {
-    if (/banned|suspended|violat|blocked/.test(t)) return 'banned';
+    if (/banned|suspended|violat|blocked|deactivat|disabled|terminat/.test(t)) return 'banned';
     return 'invalid_cookie';
   }
+  if (status === 400) return 'bad_request';
   if (status === 529 || status === 503) return 'overloaded';
   // claude.ai 有时候 200 里塞错误
   if (/rate limit|usage limit|out of messages|message limit/.test(t)) return 'rate_limited';
+  if (/banned|suspended|violat|deactivat|terminat/.test(t)) return 'banned';
   return 'unknown';
 }
 
@@ -181,6 +205,33 @@ function cooldownFromResponse(headers, bodyText, fallbackSec = 1800) {
 /* -------------------------------------------------------------------------- */
 /* 主要接口                                                                    */
 /* -------------------------------------------------------------------------- */
+
+/**
+ * 预热：GET claude.ai/new 建立浏览器式会话（带导航类请求头），
+ * 让 Cookie Jar 与网页前端一致，降低被风控识别的概率。失败无害。
+ */
+async function warmup(sessionKey, opts = {}) {
+  try {
+    await requestOnce({
+      ...opts,
+      method: 'GET',
+      path: '/new',
+      sessionKey,
+      timeoutMs: 20000,
+      extraHeaders: {
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'sec-fetch-dest': 'document',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-site': 'same-origin',
+        'cache-control': 'no-cache',
+        pragma: 'no-cache',
+        priority: 'u=0, i',
+      },
+    });
+  } catch {
+    /* 预热失败无所谓 */
+  }
+}
 
 /**
  * 用 sessionKey 换出组织信息。这一步同时验证 cookie 是否有效。
@@ -346,6 +397,7 @@ function cryptoRandomUUID() {
 
 module.exports = {
   bootstrap,
+  warmup,
   getUsage,
   createConversation,
   startCompletion,

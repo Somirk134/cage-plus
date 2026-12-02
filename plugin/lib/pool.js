@@ -32,6 +32,7 @@ class Pool {
       events: [],
       recent: [],
       usageEvents: [],
+      circuit: { status: 'closed', openedAt: 0, anomalyCount: 0, windowStart: 0, anomalyAccounts: [] },
       stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 },
     };
     this.sticky = new Map(); // stickyKey -> accountName，同一会话钉在同一账号，保 prompt cache
@@ -67,6 +68,10 @@ class Pool {
       }));
     }
     if (saved.stats) Object.assign(this.state.stats, saved.stats);
+    if (saved.circuit && typeof saved.circuit === 'object') {
+      this.state.circuit = { ...this.state.circuit, ...saved.circuit };
+      this.state.circuit.anomalyAccounts = Array.isArray(saved.circuit.anomalyAccounts) ? saved.circuit.anomalyAccounts.slice() : [];
+    }
   }
 
   save() {
@@ -189,6 +194,92 @@ class Pool {
       return ax - ay;
     });
     return fallback[0].name;
+  }
+
+  /* ------------------------------ 熔断器 ------------------------------ */
+
+  /**
+   * 账号异常熔断：区分「正常限流(429)」和「疑似封禁(401/403/400 等)」。
+   * 正常限流只冷却单账号；封禁类异常在时间窗口内累积到阈值后触发全局熔断，
+   * 暂停所有调度，避免「一个号被封 → 调度器继续用其他号发同样高风险请求 → 连坐全封」。
+   */
+  circuitConfig() {
+    return {
+      windowSec: this.cfg.circuitWindowSec ?? 600,
+      threshold: this.cfg.circuitThreshold ?? 2,
+      openSec: this.cfg.circuitOpenSec ?? 900,
+    };
+  }
+
+  /** 熔断是否打开（含 half-open 判定）。open 期内快速失败，到期后半开允许试探。 */
+  circuitAllows() {
+    const c = this.state.circuit;
+    if (c.status === 'open') {
+      const { openSec } = this.circuitConfig();
+      if (nowSec() - c.openedAt >= openSec) {
+        c.status = 'half_open';
+        this.save();
+        return { allowed: true, status: 'half_open' };
+      }
+      return { allowed: false, status: 'open', retryIn: c.openedAt + openSec - nowSec() };
+    }
+    return { allowed: true, status: c.status };
+  }
+
+  /** 半开试探成功：熔断恢复 */
+  noteCircuitSuccess() {
+    const c = this.state.circuit;
+    if (c.status !== 'closed') {
+      c.status = 'closed';
+      c.anomalyCount = 0;
+      c.windowStart = 0;
+      c.anomalyAccounts = [];
+      this._event('circuit', '恢复', '试探成功，熔断关闭');
+      this.save();
+    }
+  }
+
+  /** 记录一次封禁类异常，累积到阈值则触发熔断。返回是否触发了熔断。 */
+  noteAnomaly(name, reason) {
+    const c = this.state.circuit;
+    const { windowSec, threshold } = this.circuitConfig();
+    const now = nowSec();
+    // 滑窗：超窗则重置计数
+    if (!c.windowStart || now - c.windowStart > windowSec) {
+      c.windowStart = now;
+      c.anomalyCount = 0;
+      c.anomalyAccounts = [];
+    }
+    // 同一账号在窗口内只算一次（避免单账号反复失败误触发）
+    if (!c.anomalyAccounts.includes(name)) {
+      c.anomalyAccounts.push(name);
+      c.anomalyCount = c.anomalyAccounts.length;
+    }
+    this._event('anomaly', name, reason || 'suspected_ban');
+    if (c.anomalyCount >= threshold && c.status === 'closed') {
+      c.status = 'open';
+      c.openedAt = now;
+      const { openSec } = this.circuitConfig();
+      log('error', `检测到 ${c.anomalyCount} 个账号疑似封禁，熔断 ${Math.round(openSec / 60)} 分钟，暂停调度防止连坐`);
+      this._event('circuit', '熔断', `${c.anomalyCount} 个账号异常，暂停 ${Math.round(openSec / 60)} 分钟`);
+      this.save();
+      return true;
+    }
+    this.save();
+    return false;
+  }
+
+  /** 熔断状态快照（供前端展示） */
+  circuitSnapshot() {
+    const c = this.state.circuit;
+    const { openSec } = this.circuitConfig();
+    return {
+      status: c.status,
+      anomalyCount: c.anomalyCount,
+      anomalyAccounts: c.anomalyAccounts.slice(),
+      openedAt: c.openedAt || null,
+      retryIn: c.status === 'open' ? Math.max(0, c.openedAt + openSec - nowSec()) : null,
+    };
   }
 
   /**
@@ -426,6 +517,7 @@ class Pool {
         };
       }),
       events: this.state.events.slice(-30).reverse(),
+      circuit: this.circuitSnapshot(),
     };
   }
 }

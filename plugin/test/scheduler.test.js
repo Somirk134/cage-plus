@@ -9,6 +9,7 @@ const { ContextCompressor } = require('../lib/context');
 const { Pool } = require('../lib/pool');
 const { normalizeUsagePayload } = require('../lib/usage');
 const { estimateTokens, toWebPayload } = require('../lib/transform');
+const { nowSec } = require('../lib/util');
 
 let passed = 0;
 let failed = 0;
@@ -296,6 +297,92 @@ test('sticky：manualSelection 优先于 sticky', () => {
   pool.bindSticky('session-1', 'b');
   pool.forceSwitch('a');
   assert.strictEqual(pool.pick({ sticky: 'session-1' }), 'a');
+});
+
+console.log('\n=== pool.js: 熔断器 ===');
+test('circuitAllows：初始 closed 允许调度', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a')], sf);
+  const r = pool.circuitAllows();
+  assert.strictEqual(r.allowed, true);
+  assert.strictEqual(r.status, 'closed');
+});
+
+test('noteAnomaly：单个账号异常不触发熔断', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b')], sf);
+  const tripped = pool.noteAnomaly('a', 'banned');
+  assert.strictEqual(tripped, false, '单账号异常不应触发熔断');
+  assert.strictEqual(pool.circuitAllows().allowed, true);
+});
+
+test('noteAnomaly：窗口内 2 个不同账号异常触发熔断', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b'), makeAccount('c')], sf);
+  const cfg = { ...pool.cfg, circuitThreshold: 2, circuitWindowSec: 600, circuitOpenSec: 900 };
+  pool.cfg = cfg;
+  pool.noteAnomaly('a', 'banned');
+  const tripped = pool.noteAnomaly('b', 'invalid_cookie');
+  assert.strictEqual(tripped, true, '2 个账号异常应触发熔断');
+  assert.strictEqual(pool.circuitAllows().allowed, false, '熔断打开后禁止调度');
+  assert.strictEqual(pool.circuitAllows().status, 'open');
+});
+
+test('noteAnomaly：同一账号窗口内只算一次', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b')], sf);
+  pool.cfg = { ...pool.cfg, circuitThreshold: 2 };
+  pool.noteAnomaly('a', 'banned');
+  pool.noteAnomaly('a', 'banned'); // 同账号重复
+  const tripped = pool.noteAnomaly('a', 'banned');
+  assert.strictEqual(tripped, false, '同账号重复异常不触发熔断');
+});
+
+test('熔断到期后进入半开，试探成功恢复 closed', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b')], sf);
+  pool.cfg = { ...pool.cfg, circuitThreshold: 2, circuitWindowSec: 600, circuitOpenSec: 1 };
+  pool.noteAnomaly('a', 'banned');
+  pool.noteAnomaly('b', 'invalid_cookie');
+  assert.strictEqual(pool.circuitAllows().allowed, false);
+  // openSec=1，1 秒后到期进入 half_open
+  pool.state.circuit.openedAt = nowSec() - 2;
+  const half = pool.circuitAllows();
+  assert.strictEqual(half.allowed, true);
+  assert.strictEqual(half.status, 'half_open');
+  pool.noteCircuitSuccess();
+  assert.strictEqual(pool.circuitAllows().status, 'closed');
+});
+
+test('circuitSnapshot：暴露熔断状态与异常账号', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b')], sf);
+  pool.noteAnomaly('a', 'banned');
+  const snap = pool.circuitSnapshot();
+  assert.strictEqual(snap.anomalyCount, 1);
+  assert.deepStrictEqual(snap.anomalyAccounts, ['a']);
+  assert.strictEqual(snap.status, 'closed');
+});
+
+test('熔断持久化：restore 后状态保留', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a'), makeAccount('b')], sf);
+  pool.cfg = { ...pool.cfg, circuitThreshold: 2 };
+  pool.noteAnomaly('a', 'banned');
+  pool.noteAnomaly('b', 'banned');
+  pool.saveNow();
+  const pool2 = makePool([makeAccount('a'), makeAccount('b')], sf);
+  pool2.restore(JSON.parse(fs.readFileSync(sf, 'utf8')));
+  assert.strictEqual(pool2.circuitAllows().allowed, false, '熔断状态应持久化');
+  assert.strictEqual(pool2.state.circuit.anomalyAccounts.length, 2);
+});
+
+test('snapshot 包含 circuit 字段', () => {
+  const sf = tempStateFile();
+  const pool = makePool([makeAccount('a')], sf);
+  const snap = pool.snapshot();
+  assert.ok(snap.circuit, 'snapshot 应包含 circuit');
+  assert.strictEqual(snap.circuit.status, 'closed');
 });
 
 console.log('\n=== transform.js: 回归 ===');
