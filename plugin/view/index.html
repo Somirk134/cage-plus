@@ -1,85 +1,91 @@
 <!doctype html>
 <html lang="zh-CN" data-scheme="dark">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>调度器</title>
-<link rel="stylesheet" href="style.css" />
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
+  <title>调度器</title>
+  <link rel="stylesheet" href="style.css" />
 </head>
 <body>
 <main class="wrap">
   <header class="head">
-    <div class="head-title">
-      <span class="dot" id="proxy-dot" aria-hidden="true"></span>
-      <h1>Claude 账号调度器</h1>
+    <div>
+      <div class="head-title"><h1>Claude 账号调度器</h1><span class="version">0.2</span></div>
+      <p class="subtitle"><span class="dot" id="proxy-dot" aria-hidden="true"></span><span id="proxy-label">正在连接调度服务</span><span class="separator">·</span><span id="sync-time">等待同步</span></p>
     </div>
     <div class="head-actions">
-      <button type="button" class="btn" id="btn-probe">检查账号</button>
-      <button type="button" class="btn btn-primary" id="btn-add">添加账号</button>
+      <button type="button" class="btn" id="btn-autodetect"><span data-icon="scan"></span>同步浏览器账号</button>
+      <button type="button" class="btn btn-primary" id="btn-add"><span data-icon="plus"></span>添加账号</button>
     </div>
   </header>
 
-  <!-- 连接信息 -->
-  <section class="conn" id="conn" hidden>
-    <div class="conn-row">
-      <span class="conn-label">代理地址</span>
-      <code id="conn-base">-</code>
-      <button type="button" class="mini-btn" id="btn-copy-base">复制</button>
+  <div class="banner error" id="conn-error" hidden role="status"><span data-icon="alert"></span><span id="conn-error-text"></span></div>
+  <div class="banner" id="notice" hidden role="status" aria-live="polite"></div>
+
+  <section class="stats" id="stats" aria-label="调度概览">
+    <div class="stat"><span class="stat-label">可用账号</span><div><strong id="st-ready">—</strong><span class="stat-secondary" id="st-total"></span></div><span class="stat-detail" id="st-cooling">等待同步</span></div>
+    <div class="stat"><span class="stat-label">近 5h 调用</span><div><strong id="st-request">—</strong><span class="stat-unit">次</span></div><span class="stat-detail">本调度器观测</span></div>
+    <div class="stat"><span class="stat-label">近 5h Token</span><div><strong id="st-tokens">—</strong></div><span class="stat-detail">输入 + 输出 · 含估算</span></div>
+    <div class="stat"><span class="stat-label">累计切换 / 限流</span><div><strong id="st-switch">—</strong><span class="stat-secondary">/</span><strong id="st-limited">—</strong></div><span class="stat-detail">调度事件</span></div>
+  </section>
+
+  <details class="connection panel" id="conn" hidden>
+    <summary><span class="section-title"><span data-icon="link"></span>接入配置</span><code id="conn-base">—</code><span class="summary-hint">展开配置</span></summary>
+    <div class="connection-body">
+      <p class="muted">接口运行在 Cage 内，浏览器登录、请求转发与调度使用同一环境。</p>
+      <div class="conn-row"><span class="conn-label">Anthropic</span><code id="conn-anthropic">—</code><button type="button" class="icon-btn" id="btn-copy-anthropic" aria-label="复制 Anthropic 地址"><span data-icon="copy"></span></button></div>
+      <div class="conn-row"><span class="conn-label">OpenAI</span><code id="conn-openai">—</code><button type="button" class="icon-btn" id="btn-copy-openai" aria-label="复制 OpenAI 地址"><span data-icon="copy"></span></button></div>
+      <div class="conn-row"><span class="conn-label">Shell 环境变量</span><code id="conn-env">—</code><button type="button" class="icon-btn" id="btn-copy-env" aria-label="复制环境变量"><span data-icon="copy"></span></button></div>
+      <p class="fineprint">本地接入默认免密；工具若要求 API Key，可填写占位值 <code>pool</code>。</p>
     </div>
-    <div class="conn-row">
-      <span class="conn-label">Claude Code</span>
-      <code id="conn-anthropic">-</code>
-      <button type="button" class="mini-btn" id="btn-copy-anthropic">复制</button>
+  </details>
+
+  <section class="account-section" aria-labelledby="accounts-title">
+    <div class="section-head">
+      <div class="section-heading"><h2 id="accounts-title">账号列表</h2><span class="count-badge" id="account-count">0</span><span class="muted" id="account-summary"></span></div>
+      <div class="section-actions"><button type="button" class="btn" id="btn-usage"><span data-icon="chart"></span>刷新用量</button><button type="button" class="btn" id="btn-probe"><span data-icon="refresh"></span>检查状态</button></div>
     </div>
-    <div class="conn-row">
-      <span class="conn-label">OpenAI</span>
-      <code id="conn-openai">-</code>
-      <button type="button" class="mini-btn" id="btn-copy-openai">复制</button>
+    <div class="accounts" id="accounts"></div>
+    <div class="empty panel" id="empty" hidden>
+      <span class="empty-art" data-icon="users"></span><h3>把第一个账号加入调度</h3>
+      <p>在内置浏览器登录 claude.ai，然后同步当前账号。</p>
+      <button type="button" class="btn btn-primary" id="btn-add2">同步浏览器账号</button>
+    </div>
+    <p class="fineprint usage-explanation">额度百分比来自上游用量接口；“本地”统计只包含经过本调度器的请求。未返回读数时显示“暂无读数”。</p>
+  </section>
+
+  <section class="logs-section" aria-labelledby="logs-title">
+    <div class="section-head">
+      <div class="section-heading"><h2 id="logs-title">调用记录</h2><span class="count-badge" id="log-count">0</span><span class="muted">最近 300 条</span></div>
+      <div class="section-actions"><button type="button" class="btn" id="btn-export"><span data-icon="download"></span>导出</button><button type="button" class="icon-btn" id="btn-clear-logs" aria-label="清空调用记录" title="清空调用记录"><span data-icon="trash"></span></button></div>
+    </div>
+    <div class="panel log-panel">
+      <div class="log-toolbar">
+        <div class="tabs" role="tablist" aria-label="日志类型"><button type="button" role="tab" aria-selected="true" class="tab active" data-tab="requests">请求</button><button type="button" role="tab" aria-selected="false" class="tab" data-tab="events">调度事件</button></div>
+        <div class="filters" id="log-filters"><label class="sr-only" for="log-account">筛选账号</label><select id="log-account"><option value="">全部账号</option></select><label class="sr-only" for="log-status">筛选结果</label><select id="log-status"><option value="">全部结果</option><option value="success">成功</option><option value="error">异常</option><option value="rate_limited">限流</option></select><button type="button" class="icon-btn" id="btn-refresh" aria-label="刷新记录" title="刷新"><span data-icon="refresh"></span></button></div>
+      </div>
+      <div class="table-scroll" tabindex="0" aria-label="调用记录表格">
+        <table class="logs-table" id="requests-table"><thead><tr><th scope="col">时间</th><th scope="col">账号 / 接口</th><th scope="col">模型</th><th scope="col">结果</th><th scope="col">Token <span class="dim">入 / 出</span></th><th scope="col">耗时</th><th scope="col"><span class="sr-only">详情</span></th></tr></thead><tbody id="logs-body"></tbody></table>
+        <table class="logs-table" id="events-table" hidden><thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">账号</th><th scope="col">详情</th></tr></thead><tbody id="events-body"></tbody></table>
+      </div>
+      <div class="logs-empty" id="logs-empty"><span data-icon="activity"></span><p>暂无调用记录</p><span class="muted">接入 Agent 后，请求结果会自动出现在这里。</span></div>
+      <div class="log-footer"><span class="dot small" aria-hidden="true"></span><span id="log-refresh-label">每 5 秒同步 · 日志跨重启保留</span><span class="push" id="log-summary"></span></div>
     </div>
   </section>
-
-  <section class="conn-error" id="conn-error" hidden>
-    <span class="err-dot"></span> HTTP 代理未启动：<span id="conn-error-text"></span>
-  </section>
-
-  <!-- 统计条 -->
-  <section class="stats" id="stats" hidden>
-    <div class="stat"><span class="stat-num" id="st-switch">0</span><span class="stat-label">切号</span></div>
-    <div class="stat"><span class="stat-num" id="st-request">0</span><span class="stat-label">请求</span></div>
-    <div class="stat"><span class="stat-num" id="st-limited">0</span><span class="stat-label">限流</span></div>
-    <div class="stat"><span class="stat-num" id="st-dead">0</span><span class="stat-label">失效</span></div>
-    <div class="stat"><span class="stat-num" id="st-reject">0</span><span class="stat-label">拒绝</span></div>
-  </section>
-
-  <!-- 账号列表 -->
-  <section class="accounts" id="accounts"></section>
-
-  <!-- 空状态 -->
-  <section class="empty" id="empty" hidden>
-    <div class="empty-icon">◎</div>
-    <p>还没有账号。</p>
-    <p class="empty-sub">点右上角「添加账号」，粘贴 claude.ai 的 sessionKey。</p>
-    <button type="button" class="btn btn-primary" id="btn-add2">添加账号</button>
-  </section>
-
-  <p class="note" id="note">连接中…</p>
+  <p class="note" id="note" aria-live="polite"></p>
 </main>
 
-<!-- 添加账号对话框 -->
-<dialog class="dlg" id="dlg-add">
-  <form method="dialog" class="dlg-form" id="form-add">
-    <h2>添加账号</h2>
-    <p class="dlg-hint">浏览器登录 claude.ai → F12 → Application → Cookies → 复制 <code>sessionKey</code> 的值。</p>
-    <label>账号名<input type="text" id="f-name" placeholder="例如 free-1" autocomplete="off" /></label>
-    <label>sessionKey<input type="password" id="f-key" placeholder="sk-ant-sid01-..." autocomplete="off" /></label>
-    <div class="dlg-actions">
-      <button type="button" class="btn" id="btn-cancel">取消</button>
-      <button type="submit" class="btn btn-primary" id="btn-submit">校验并添加</button>
-    </div>
-    <p class="dlg-msg" id="dlg-msg"></p>
+<dialog class="dlg" id="dlg-add" aria-labelledby="add-title">
+  <form class="dlg-form" id="form-add">
+    <div class="dialog-head"><h2 id="add-title">添加账号</h2><button type="button" class="icon-btn" id="btn-cancel" aria-label="关闭"><span data-icon="close"></span></button></div>
+    <p class="dlg-hint">推荐先在内置浏览器登录，然后使用「同步浏览器账号」。也可以手动填写已有凭据。</p>
+    <label for="f-name">账号名称<input type="text" id="f-name" placeholder="例如 free-1" autocomplete="off" maxlength="64" required /></label>
+    <label for="f-key">sessionKey<input type="password" id="f-key" placeholder="sk-ant-sid02-…" autocomplete="off" spellcheck="false" required /></label>
+    <p class="dlg-msg" id="dlg-msg" role="status" aria-live="polite"></p>
+    <div class="dlg-actions"><button type="button" class="btn" id="btn-cancel2">取消</button><button type="submit" class="btn btn-primary" id="btn-submit">校验并添加</button></div>
   </form>
 </dialog>
-
 <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -70,6 +70,15 @@ const CFG = {
   minGapMs: 3000,
   maxConcurrent: 2,
   apiKey: null,
+  // 上下文压缩：避免历史越滚越长、切号时重复投喂完整上下文
+  context: {
+    enabled: true,
+    maxContextTokens: 16000,
+    summarizeThreshold: 0.6,
+    keepRecentMessages: 6,
+    minMessagesToCompress: 12,
+    maxSummaryInputTokens: 8000,
+  },
 };
 
 /* -------------------------------------------------------------------------- */
@@ -117,7 +126,7 @@ function startProxy() {
       server.listen(candidate, '0.0.0.0');
       pool = inst.pool;
       pool.restore(readJson(STATE_FILE, null));
-      proxy = { server, port: candidate };
+      proxy = { server, port: candidate, recent: inst.recent, getRecent: inst.getRecent, clearLogs: inst.clearLogs };
       log('ok', `HTTP 代理已启动 0.0.0.0:${candidate}`);
       return proxy;
     } catch (e) {
@@ -254,8 +263,10 @@ const TOOLS = [
       properties: {
         name: { type: 'string', description: '账号显示名，例如 free-1' },
         session_key: { type: 'string', description: 'claude.ai 的 sessionKey cookie 值，sk-ant-sid01- 开头' },
+        sessionKey: { type: 'string', description: 'session_key 的兼容别名' },
       },
-      required: ['name', 'session_key'],
+      required: ['name'],
+      anyOf: [{ required: ['session_key'] }, { required: ['sessionKey'] }],
     },
     _meta: { ui: { visibility: ['app'] } },
   },
@@ -291,9 +302,34 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
-    name: 'scheduler_probe',
-    description: '重新校验所有账号的 cookie 是否还有效，并刷新组织信息。',
+    name: 'scheduler_set_enabled',
+    description: '启用或停用指定账号；停用的账号不会接收代理请求。',
+    inputSchema: {
+      type: 'object',
+      properties: { name: { type: 'string' }, enabled: { type: 'boolean' } },
+      required: ['name', 'enabled'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_clear_logs',
+    description: '清空请求日志和切换事件，保留账号状态与用量统计。',
     inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_usage',
+    description: '刷新指定账号或全部账号的上游用量读数，与本地观测用量分别返回。',
+    inputSchema: {
+      type: 'object',
+      properties: { name: { type: 'string', description: '可选账号名；省略时刷新全部账号' } },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_probe',
+    description: '重新校验指定账号或全部账号的 cookie，并刷新组织信息。',
+    inputSchema: { type: 'object', properties: { name: { type: 'string', description: '可选账号名；省略时检查全部账号' } } },
     _meta: { ui: { visibility: ['app'] } },
   },
   {
@@ -323,7 +359,7 @@ function sessionKeyOf(input) {
 
 function buildSnapshot() {
   if (!pool) {
-    return { accounts: [], proxy: { running: false, error: proxyError || '代理未启动' }, connection: null, stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 } };
+    return { accounts: [], proxy: { running: false, error: proxyError || '代理未启动', recent: [] }, connection: null, stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 } };
   }
   const snap = pool.snapshot();
   const connection = proxy
@@ -335,7 +371,8 @@ function buildSnapshot() {
         env_openai: `OPENAI_BASE_URL=http://127.0.0.1:${proxy.port}/v1`,
       }
     : null;
-  return { ...snap, proxy: proxy ? { port: proxy.port, running: true, error: null } : { running: false, error: proxyError }, connection };
+  const recent = proxy?.getRecent ? proxy.getRecent() : proxy?.recent ? proxy.recent.slice(-300).reverse() : [];
+  return { ...snap, proxy: proxy ? { port: proxy.port, running: true, error: null, recent } : { running: false, error: proxyError, recent: [] }, connection };
 }
 
 /**
@@ -406,6 +443,40 @@ async function performAutodetect(requestedName) {
   return { ok: true, name, email, org: orgUuid };
 }
 
+let usageRefresh = null;
+
+async function refreshUsage(name) {
+  if (!pool) return [{ ok: false, error: '代理未启动' }];
+  if (usageRefresh) await usageRefresh;
+  const selected = name ? accounts.filter((account) => account.name === name) : accounts.filter((account) => !account.disabled);
+  if (name && !selected.length) return [{ name, ok: false, error: `没有账号 "${name}"` }];
+  const task = (async () => {
+    const results = [];
+    for (const account of selected) {
+      try {
+        const result = await cw.getUsage(account.sessionKey, account.orgUuid, account.cookieHeader ? { cookieHeader: account.cookieHeader } : {});
+        if (!result || result.ok === false) {
+          results.push({ name: account.name, ok: false, error: result?.error || result?.kind || '没有用量读数' });
+          continue;
+        }
+        const quota = result.quota || result;
+        pool.setQuota(account.name, quota);
+        results.push({ name: account.name, ok: true, quota: pool.info(account.name).quota || null });
+      } catch (error) {
+        results.push({ name: account.name, ok: false, error: error.message });
+      }
+    }
+    return results;
+  })();
+  usageRefresh = task;
+  try { return await task; } finally { if (usageRefresh === task) usageRefresh = null; }
+}
+
+// 只读刷新与状态轮询分开；不从 UI 状态请求触发上游调用。
+const usageRefreshTimer = setInterval(() => { refreshUsage().catch((error) => log('warn', `用量刷新失败: ${error.message}`)); }, 15 * 60 * 1000);
+usageRefreshTimer.unref?.();
+setImmediate(() => { refreshUsage().catch((error) => log('warn', `用量刷新失败: ${error.message}`)); });
+
 // 启动兜底：池子为空时自动检测一次浏览器登录的账号，
 // 这样 reload 或重启后无需手动点「自动检测」。
 setImmediate(async () => {
@@ -439,7 +510,7 @@ async function callTool(name, args) {
 
     case 'scheduler_add_account': {
       const name = String(args.name || '').trim();
-      const key = sessionKeyOf(args.session_key);
+      const key = sessionKeyOf(args.session_key) || sessionKeyOf(args.sessionKey);
       if (!name) return errResult('请提供账号名');
       if (!key) return errResult('sessionKey 无效，应以 sk-ant-sid01- 开头');
       if (accounts.some((a) => a.name === name)) return errResult(`账号 "${name}" 已存在`);
@@ -494,30 +565,60 @@ async function callTool(name, args) {
       const name = String(args.name || '').trim();
       if (!pool.state.accounts[name]) return errResult(`没有账号 "${name}"`);
       pool.forceSwitch(name);
-      return { content: [{ type: 'text', text: 'ok' }], structuredContent: { ok: true, active: name } };
+      return { content: [{ type: 'text', text: 'ok' }], structuredContent: { ok: true, active: pool.pick() } };
+    }
+
+    case 'scheduler_set_enabled': {
+      const name = String(args.name || '').trim();
+      const account = accounts.find((item) => item.name === name);
+      if (!account) return errResult(`没有账号 "${name}"`);
+      if (typeof args.enabled !== 'boolean') return errResult('请提供 enabled 布尔值');
+      account.disabled = !args.enabled;
+      saveAccounts(accounts);
+      pool.saveNow();
+      const result = { ok: true, name, enabled: !account.disabled, active: pool.pick() };
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+    }
+
+    case 'scheduler_clear_logs': {
+      if (proxy?.clearLogs) proxy.clearLogs();
+      const result = { ok: true };
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+    }
+
+    case 'scheduler_usage': {
+      const results = await refreshUsage(String(args.name || '').trim() || null);
+      const result = { ok: results.every((item) => item.ok), results };
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
     }
 
     case 'scheduler_probe': {
+      const name = String(args.name || '').trim();
+      const selected = name ? accounts.filter((account) => account.name === name) : accounts;
+      if (name && !selected.length) return errResult(`没有账号 "${name}"`);
+
       const results = [];
-      for (const a of accounts) {
-        const r = await cw.bootstrap(a.sessionKey).catch((e) => ({ ok: false, error: e.message }));
+      for (const account of selected) {
+        const options = account.cookieHeader ? { cookieHeader: account.cookieHeader } : {};
+        const r = await cw.bootstrap(account.sessionKey, options).catch((e) => ({ ok: false, error: e.message }));
         if (r.ok) {
-          pool.revive(a.name);
-          if (r.orgUuid) a.orgUuid = r.orgUuid;
-          if (r.email) a.email = r.email;
-          if (r.orgName) a.orgName = r.orgName;
-          if (r.plan) a.plan = r.plan;
-          results.push({ name: a.name, ok: true, plan: r.plan, email: r.email });
+          pool.revive(account.name);
+          if (r.orgUuid) account.orgUuid = r.orgUuid;
+          if (r.email) account.email = account.email;
+          if (r.orgName) account.orgName = r.orgName;
+          if (r.plan) account.plan = r.plan;
+          results.push({ name: account.name, ok: true, plan: r.plan, email: r.email });
         } else {
-          if (r.kind === 'invalid_cookie' || r.kind === 'banned') pool.noteDead(a.name, r.kind);
-          results.push({ name: a.name, ok: false, error: r.error || r.kind });
+          if (r.kind === 'invalid_cookie' || r.kind === 'banned') pool.noteDead(account.name, r.kind);
+          results.push({ name: account.name, ok: false, error: r.error || r.kind || 'probe_failed' });
         }
       }
       saveAccounts(accounts);
       pool.saveNow();
+      const result = { ok: results.every((item) => item.ok), results };
       return {
-        content: [{ type: 'text', text: JSON.stringify(results) }],
-        structuredContent: { ok: true, results },
+        content: [{ type: 'text', text: JSON.stringify(result) }],
+        structuredContent: result,
       };
     }
 

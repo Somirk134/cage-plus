@@ -232,6 +232,28 @@ async function bootstrap(sessionKey, opts = {}) {
   };
 }
 
+/** Read-only quota lookup. Free accounts may legitimately return null windows. */
+async function getUsage(sessionKey, orgUuid, opts = {}) {
+  const res = await requestOnce({
+    ...opts,
+    method: 'GET',
+    path: `/api/organizations/${encodeURIComponent(orgUuid)}/usage`,
+    sessionKey,
+    timeoutMs: opts.timeoutMs || 20000,
+  });
+  if (res.status !== 200) {
+    return { ok: false, status: res.status, kind: classifyError(res.status, res.body), error: `用量接口返回 HTTP ${res.status}` };
+  }
+  try {
+    const { normalizeUsagePayload } = require('./usage');
+    const quota = normalizeUsagePayload(JSON.parse(res.body), 'api');
+    if (!quota) return { ok: false, status: 200, kind: 'invalid_response', error: '用量接口返回了非预期的数据格式' };
+    return { ok: true, status: 200, quota };
+  } catch {
+    return { ok: false, status: 200, kind: 'invalid_response', error: '用量接口返回不是 JSON' };
+  }
+}
+
 /** 建一个临时会话，返回 chat uuid */
 async function createConversation(sessionKey, orgUuid, opts = {}) {
   const uuid = cryptoRandomUUID();
@@ -324,6 +346,7 @@ function cryptoRandomUUID() {
 
 module.exports = {
   bootstrap,
+  getUsage,
   createConversation,
   startCompletion,
   deleteConversation,

@@ -16,6 +16,10 @@
 
 const { nowSec, writeJsonAtomic, log } = require('./util');
 
+const WINDOW_5H = 5 * 3600;
+const WINDOW_7D = 7 * 24 * 3600;
+const tokenCount = (value) => Number.isFinite(Number(value)) ? Math.max(0, Math.floor(Number(value))) : 0;
+
 class Pool {
   constructor(cfg, accounts, stateFile) {
     this.cfg = cfg;
@@ -23,10 +27,14 @@ class Pool {
     this.stateFile = stateFile;
     this.state = {
       cursor: 0,
+      manualSelection: null,
       accounts: {},
       events: [],
+      recent: [],
+      usageEvents: [],
       stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 },
     };
+    this.sticky = new Map(); // stickyKey -> accountName，同一会话钉在同一账号，保 prompt cache
     for (const a of accounts) this.state.accounts[a.name] = { status: 'ready' };
     this._saveTimer = null;
   }
@@ -40,8 +48,24 @@ class Pool {
         if (this.state.accounts[name]) this.state.accounts[name] = info;
       }
     }
-    if (typeof saved.cursor === 'number') this.state.cursor = saved.cursor;
+    if (Number.isInteger(saved.cursor)) this.state.cursor = saved.cursor;
+    if (typeof saved.manualSelection === 'string' && this.account(saved.manualSelection)) {
+      this.state.manualSelection = saved.manualSelection;
+    }
     if (Array.isArray(saved.events)) this.state.events = saved.events.slice(-200);
+    if (Array.isArray(saved.recent)) this.state.recent.splice(0, this.state.recent.length, ...saved.recent.slice(-300));
+    if (Array.isArray(saved.usageEvents)) {
+      this.state.usageEvents = saved.usageEvents.filter((event) =>
+        event && typeof event.account === 'string' && Number.isFinite(event.ts) && event.ts > nowSec() - WINDOW_7D
+      ).map((event) => ({
+        ts: event.ts,
+        account: event.account,
+        status: event.status,
+        input_tokens: tokenCount(event.input_tokens),
+        output_tokens: tokenCount(event.output_tokens),
+        estimated: event.estimated !== false,
+      }));
+    }
     if (saved.stats) Object.assign(this.state.stats, saved.stats);
   }
 
@@ -115,21 +139,38 @@ class Pool {
 
   /**
    * 选一个可用账号。
-   * 排序：先按 priority 分层，层内用 lastUsed 最久没用过的（轮询），
+   * 排序：先按「健康度评分」分层，同分时用 lastUsed 最久没用过的（轮询），
    * 这样同一优先级的多个号会被均匀用掉，而不是逮着一个烧。
+   *
+   * 健康度综合：优先级、上游用量（越接近满越低）、连续失败次数。
+   * 用量读数来自 message_limit 事件 / usage 接口，没有读数时不做用量惩罚。
    */
   pick(opts = {}) {
-    const { exclude = null } = opts;
+    const { exclude = null, sticky = null } = opts;
     const candidates = this.accounts
       .filter((a) => !a.disabled)
       .filter((a) => !exclude || !exclude.has(a.name))
       .filter((a) => this.usable(a.name));
 
     if (candidates.length) {
+      // 默认 cursor=0 不是手动选择；仅 forceSwitch 设置的显式选择优先。
+      const manual = this.state.manualSelection;
+      if (manual) {
+        const selected = candidates.find((a) => a.name === manual);
+        if (selected) return selected.name;
+      }
+      // 会话亲和：相同上下文优先命中同一账号，保住 prompt cache，减少重复 token
+      if (sticky) {
+        const bound = this.sticky.get(sticky);
+        if (bound) {
+          const hit = candidates.find((a) => a.name === bound);
+          if (hit) return hit.name;
+        }
+      }
       candidates.sort((x, y) => {
-        const px = x.priority ?? 100;
-        const py = y.priority ?? 100;
-        if (px !== py) return px - py;
+        const sx = this.healthScore(x.name);
+        const sy = this.healthScore(y.name);
+        if (sx !== sy) return sy - sx;
         const lx = this.info(x.name).lastUsed || 0;
         const ly = this.info(y.name).lastUsed || 0;
         return lx - ly;
@@ -148,6 +189,113 @@ class Pool {
       return ax - ay;
     });
     return fallback[0].name;
+  }
+
+  /**
+   * 账号健康度评分（越高越优先）。综合：优先级、上游 5h 用量、连续失败。
+   */
+  healthScore(name) {
+    const a = this.account(name);
+    const i = this.info(name);
+    if (!a) return -1000;
+    let score = 100;
+    // 优先级：越低越优先（默认 100），换算成加分
+    score += 100 - (a.priority ?? 100);
+    // 上游用量：越接近满越低
+    const pct = this.fiveHourPercent(name);
+    if (pct != null) {
+      if (pct >= 95) score -= 40;
+      else if (pct >= 80) score -= 20;
+      else if (pct >= 60) score -= 6;
+      else if (pct >= 40) score -= 2;
+    }
+    // 连续失败惩罚
+    score -= (i.failStreak || 0) * 12;
+    return score;
+  }
+
+  /** 上游 5h 用量百分比（没有读数返回 null） */
+  fiveHourPercent(name) {
+    const i = this.info(name);
+    const v = i.quota?.fiveHour?.utilizationPercent ?? i.quota?.five_hour?.utilizationPercent ?? null;
+    if (v == null || !Number.isFinite(Number(v))) return null;
+    return Math.max(0, Math.min(100, Number(v)));
+  }
+
+  /* ------------------------------ 本地观测用量 ------------------------------ */
+
+  noteUsage(name, record) {
+    if (!this.account(name)) return;
+    const i = this.info(name);
+    i.requestCount = (i.requestCount || 0) + 1;
+    if (record.status === 'rate_limited') i.limitedCount = (i.limitedCount || 0) + 1;
+    this.state.usageEvents.push({
+      ts: Number.isFinite(record.ts) ? record.ts : nowSec(),
+      account: name,
+      status: record.status,
+      input_tokens: tokenCount(record.usage?.input_tokens),
+      output_tokens: tokenCount(record.usage?.output_tokens),
+      estimated: record.usageEstimated !== false,
+    });
+    this._pruneUsage();
+    this.save();
+  }
+
+  _pruneUsage(now = nowSec()) {
+    this.state.usageEvents = this.state.usageEvents.filter((event) => event.ts > now - WINDOW_7D);
+  }
+
+  usage(name, now = nowSec()) {
+    const events = this.state.usageEvents.filter((event) => event.account === name && event.ts <= now);
+    const window = (seconds) => {
+      const observed = events.filter((event) => event.ts > now - seconds);
+      const totals = { observedRequests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, rateLimited: 0 };
+      for (const event of observed) {
+        totals.observedRequests++;
+        totals.inputTokens += event.input_tokens;
+        totals.outputTokens += event.output_tokens;
+        if (event.status === 'rate_limited') totals.rateLimited++;
+      }
+      totals.totalTokens = totals.inputTokens + totals.outputTokens;
+      const oldest = observed.reduce((earliest, event) => Math.min(earliest, event.ts), Number.POSITIVE_INFINITY);
+      return { totals, resetAt: observed.length ? oldest + seconds : null };
+    };
+    const short = window(WINDOW_5H);
+    const long = window(WINDOW_7D);
+    return {
+      window5h: short.totals,
+      window7d: long.totals,
+      observedOnly: true,
+      resetAt5h: short.resetAt,
+      resetAt7d: long.resetAt,
+    };
+  }
+
+  /** 上游返回的用量读数；与本地 observed usage 分开保存。 */
+  setQuota(name, quota) {
+    if (!this.account(name) || !quota || typeof quota !== 'object') return;
+
+    const keys = ['fiveHour', 'sevenDay'].filter((key) => quota[key] && typeof quota[key] === 'object');
+    if (!keys.length) return;
+
+    const info = this.info(name);
+    const previous = info.quota || {};
+    const observedAt = quota.observedAt ?? nowSec();
+    const next = { ...previous };
+
+    for (const key of keys) {
+      const reading = quota[key];
+      next[key] = {
+        ...reading,
+        source: reading.source ?? quota.source ?? null,
+        observedAt: reading.observedAt ?? observedAt,
+      };
+    }
+
+    next.source = quota.source ?? previous.source ?? null;
+    next.observedAt = observedAt;
+    info.quota = next;
+    this.save();
   }
 
   /* ------------------------------ 反馈 ------------------------------ */
@@ -209,10 +357,26 @@ class Pool {
   }
 
   forceSwitch(name) {
-    if (!this.state.accounts[name]) throw new Error(`未知账号 ${name}`);
+    if (!this.account(name)) throw new Error(`未知账号 ${name}`);
     this.state.cursor = this.accounts.findIndex((a) => a.name === name);
+    this.state.manualSelection = name;
     this._event('manual', name, '手动');
     this.save();
+  }
+
+  /** 会话亲和：把 stickyKey 绑定到账号（同一会话优先复用同一账号） */
+  bindSticky(stickyKey, name) {
+    if (!stickyKey || !this.account(name)) return;
+    if (this.sticky.size > 256) {
+      const first = this.sticky.keys().next().value;
+      this.sticky.delete(first);
+    }
+    this.sticky.set(stickyKey, name);
+  }
+
+  /** 撞线/失效后解除绑定，让下一个账号接管该会话 */
+  unbindSticky(stickyKey, name) {
+    if (this.sticky.get(stickyKey) === name) this.sticky.delete(stickyKey);
   }
 
   /** 手动解除冷却/失效标记 */
@@ -228,8 +392,10 @@ class Pool {
 
   snapshot() {
     const now = nowSec();
+    this._pruneUsage(now);
+    const active = this.pick();
     return {
-      active: this.pick() || '(无可用账号)',
+      active: active || '(无可用账号)',
       reliefIn: this.reliefIn(),
       stats: this.state.stats,
       allSpentPolicy: this.cfg.allSpentPolicy,
@@ -244,7 +410,14 @@ class Pool {
           orgUuid: a.orgUuid || null,
           orgName: a.orgName || '',
           email: a.email || '',
+          plan: a.plan || '',
           status: st,
+          active: a.name === active,
+          healthScore: this.healthScore(a.name),
+          requestCount: i.requestCount || 0,
+          limitedCount: i.limitedCount || 0,
+          usage: this.usage(a.name, now),
+          quota: i.quota || null,
           cooldownIn: st === 'cooling' && i.cooldownUntil ? Math.max(0, i.cooldownUntil - now) : null,
           lastUsed: i.lastUsed || null,
           lastOk: i.lastOk || null,

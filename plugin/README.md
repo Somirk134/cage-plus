@@ -1,22 +1,31 @@
 # cage-scheduler —— Claude 账号调度器（Cage 插件）
 
-这是 `cage-plus` 项目的 **Cage 插件形态**：把多账号调度器做进 Claude-Cage 本体，在侧栏新增「调度器」菜单入口。
+把多个 claude.ai 免费账号组成一个池子，对外提供 Anthropic / OpenAI 双协议接口，撞到额度上限自动无感切号。这是 `cage-plus` 项目的 **Cage 插件形态**：侧栏新增「调度器」菜单，可视化管理 + 内置 HTTP 反向代理。
 
-## 和 CLI 形态的关系
+## 核心能力
+
+- **智能调度**：不只按时间轮询。综合账号优先级、上游 5h 用量百分比、连续失败次数计算健康度评分，优先用「额度充裕、近期稳定」的账号。
+- **撞线无感切换**：429 / 401 / 403 / 503 / 529 及 SSE 中段 `error` 事件分级处理——限流进冷却、凭据失效标记 dead、过载退避，请求失败后在**尚未向客户端写出内容前**换号重试，客户端无感知。
+- **会话亲和（sticky）**：同一会话（按 system + 前缀哈希）优先命中同一账号，保住 prompt cache，避免重复 token 计费；账号撞线后自动解除绑定、换号接管。
+- **上下文压缩**：历史超过阈值时把早期消息压缩成摘要，只保留「摘要 + 最近 N 条」，避免上下文越滚越长、切号时把完整历史重复投喂给下一个账号；摘要调用失败自动降级为滑动窗口，绝不阻塞主请求。
+- **真实用量读取**：从 `GET /usage` 接口和聊天响应的 `message_limit` 事件解析 5h / 7d 用量与重置时间；Free 账号返回 null 时显示「暂无读数」，不伪装成 0%。本地观测用量（请求数 / token 估算）独立统计，不与官方额度混淆。
+- **完整调用日志**：最近 300 条请求 + 调度事件，跨重启保留；支持按账号 / 结果筛选、错误详情展开、CSV 导出。
+
+## 与 CLI 形态的关系
 
 | 形态 | 位置 | 用途 |
 |---|---|---|
 | **CLI**（仓库根目录） | 宿主机 / guest | 命令行管理、部署到 guest |
 | **插件**（本目录 `plugin/`） | Cage 侧栏 | 侧栏「调度器」菜单，可视化管理 + 内置 HTTP 反向代理 |
 
-两者共享同一套核心逻辑（`lib/` 下的账号池、转换层、claude.ai 客户端、OpenAI 转换）。
+两者共享同一套核心逻辑（`lib/` 下的账号池、转换层、claude.ai 客户端、OpenAI 转换、用量解析、上下文压缩）。
 
 ## 插件做了什么
 
 `kind: guest`，跑在 Cage 环境内：
 
-- **MCP 服务**（`server.js`）：提供 7 个管理工具（状态、连接信息、添加/删除账号、切换、检查、恢复），同时内置 HTTP 反向代理
-- **视图页面**（`view/`）：侧栏「调度器」页面，账号状态卡片、冷却倒计时、连接信息复制、添加账号对话框
+- **MCP 服务**（`server.js`）：管理工具（状态、连接信息、添加/删除/启停账号、切换、检查、恢复、刷新用量、清空日志），同时内置 HTTP 反向代理
+- **视图页面**（`view/`）：侧栏「调度器」页面，账号状态卡片（用量进度条、冷却倒计时、健康度）、调用日志、连接信息、添加账号对话框
 - **HTTP 代理**：监听 guest 内 `0.0.0.0:8787`，提供 Anthropic + OpenAI 双协议接口，Lima 自动转发到宿主机 `127.0.0.1:8787`
 
 ## 安装
@@ -64,6 +73,29 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="pool")
 ```
 
+## 调度与上下文压缩参数
+
+在 `server.js` 的 `CFG` 里可调（默认值已针对免费账号调优）：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `defaultCooldownSec` | 1800 | 无重试信息时撞线后的兜底冷却（秒），有 `resets_at` 时优先用真实重置时间 |
+| `maxRetries` | 4 | 撞线后换号重试上限 |
+| `minGapMs` | 3000 | 同账号两次请求最小间隔（防 burst 打爆单号） |
+| `maxConcurrent` | 2 | 全局并发上限 |
+| `context.maxContextTokens` | 16000 | 上下文窗口上限 |
+| `context.summarizeThreshold` | 0.6 | 超过窗口 60% 触发摘要压缩 |
+| `context.keepRecentMessages` | 6 | 压缩后保留的最近消息条数 |
+| `context.minMessagesToCompress` | 12 | 少于这个条数不压缩 |
+
+## 测试
+
+```bash
+node test/scheduler.test.js
+```
+
+覆盖用量解析、上下文压缩（摘要成功/失败降级/缓存）、健康度评分、sticky 会话亲和、选号、窗口统计等 27 个用例。
+
 ## 目录
 
 ```
@@ -72,6 +104,7 @@ plugin/
 ├── i18n.json         15 语言
 ├── icon.svg
 ├── server.js         MCP stdio + HTTP 代理入口
-├── lib/              核心逻辑（复用仓库根目录 src/）
-└── view/             侧栏页面（index.html / app.js / style.css）
+├── lib/              核心逻辑（pool / proxy / claude-web / transform / usage / context / oai / util）
+├── view/             侧栏页面（index.html / app.js / style.css）
+└── test/             单元测试
 ```
