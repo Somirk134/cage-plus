@@ -15,7 +15,10 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const path = require('node:path');
 const { URL } = require('node:url');
+const { spawn, spawnSync } = require('node:child_process');
+const { PassThrough } = require('node:stream');
 
 const CHROME_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
@@ -80,19 +83,130 @@ function baseHeaders(sessionKey, extra = {}) {
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* TLS 指纹 sidecar：curl_cffi 模拟 Chrome 指纹，降低 Cloudflare 风控          */
+/* -------------------------------------------------------------------------- */
+
+const SIDECAR_PATH = path.join(__dirname, 'tls_sidecar.py');
+let sidecarChecked = false;
+let sidecarAvailable = false;
+
+function checkSidecar() {
+  if (sidecarChecked) return sidecarAvailable;
+  sidecarChecked = true;
+  try {
+    const r = spawnSync('python3', ['-c', 'import curl_cffi'], { timeout: 15000, encoding: 'utf8' });
+    sidecarAvailable = r.status === 0;
+  } catch {
+    sidecarAvailable = false;
+  }
+  return sidecarAvailable;
+}
+
+/** 非流式 sidecar 请求：返回 {status, headers, body} */
+function sidecarOnce(opts) {
+  return new Promise((resolve, reject) => {
+    const py = spawn('python3', [SIDECAR_PATH], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    py.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+    py.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    py.on('error', reject);
+    py.on('close', (code) => {
+      if (code !== 0) return reject(new Error(`sidecar 失败(${code}): ${stderr.slice(0, 300)}`));
+      try {
+        const r = JSON.parse(stdout);
+        if (r.error) return reject(new Error(r.error));
+        resolve({ status: r.status, headers: r.headers || {}, body: r.body || '' });
+      } catch (e) {
+        reject(e);
+      }
+    });
+    py.stdin.write(JSON.stringify(opts));
+    py.stdin.end();
+  });
+}
+
+/** 流式 sidecar 请求：返回模拟 IncomingMessage 的对象 */
+function sidecarStream(opts) {
+  return new Promise((resolve, reject) => {
+    const py = spawn('python3', [SIDECAR_PATH], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stderr = '';
+    let headerStr = '';
+    let headerDone = false;
+    let resolved = false;
+    const bodyStream = new PassThrough();
+
+    py.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    py.on('error', reject);
+
+    py.stdout.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      if (!headerDone) {
+        headerStr += text;
+        const nl = headerStr.indexOf('\n');
+        if (nl === -1) return;
+        const line = headerStr.slice(0, nl).trim();
+        const rest = headerStr.slice(nl + 1);
+        headerDone = true;
+        let header;
+        try { header = JSON.parse(line); } catch (e) { reject(e); py.kill(); return; }
+        if (header.error) { reject(new Error(header.error)); py.kill(); return; }
+        resolved = true;
+        resolve({
+          statusCode: header.status,
+          headers: header.headers || {},
+          setEncoding(enc) { bodyStream.setEncoding(enc); },
+          on(ev, cb) { bodyStream.on(ev, cb); },
+          once(ev, cb) { bodyStream.once(ev, cb); },
+          destroy() { py.kill(); bodyStream.destroy(); },
+        });
+        if (rest) bodyStream.write(rest);
+      } else {
+        bodyStream.write(text);
+      }
+    });
+
+    py.stdout.on('end', () => { bodyStream.end(); });
+    py.on('close', (code) => {
+      if (!resolved) {
+        reject(new Error(`sidecar 退出 ${code}: ${stderr.slice(0, 300)}`));
+      } else {
+        bodyStream.end();
+      }
+    });
+
+    py.stdin.write(JSON.stringify(opts));
+    py.stdin.end();
+  });
+}
+
 /**
- * 发一个请求，返回 {status, headers, body}（body 为 Buffer）
- * 流式场景用 requestStream()。
+ * 发一个请求，返回 {status, headers, body}（body 为字符串）
+ * 流式场景用 requestStream()。优先走 TLS 指纹 sidecar，失败回退 Node 原生。
  */
 function requestOnce(opts) {
-  const { base = DEFAULT_BASE, method = 'GET', path, sessionKey, body, timeoutMs = 60000, extraHeaders, cookieHeader } = opts;
-  const u = new URL(path, base);
+  const { base = DEFAULT_BASE, method = 'GET', path: reqPath, sessionKey, body, timeoutMs = 60000, extraHeaders, cookieHeader } = opts;
+  const u = new URL(reqPath, base);
   const isHttps = u.protocol === 'https:';
   const payload = body == null ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
 
   const headers = baseHeaders(sessionKey, { ...(extraHeaders || {}), cookieHeader });
   if (payload) headers['content-length'] = payload.length;
 
+  if (isHttps && checkSidecar()) {
+    return sidecarOnce({
+      method,
+      url: u.toString(),
+      headers,
+      body: payload ? payload.toString('utf8') : null,
+      timeout: Math.max(10, Math.ceil(timeoutMs / 1000)),
+    }).catch(() => nodeRequestOnce({ u, isHttps, method, headers, payload, timeoutMs }));
+  }
+  return nodeRequestOnce({ u, isHttps, method, headers, payload, timeoutMs });
+}
+
+function nodeRequestOnce({ u, isHttps, method, headers, payload, timeoutMs }) {
   return new Promise((resolve, reject) => {
     const req = (isHttps ? https : http).request(
       {
@@ -124,10 +238,10 @@ function requestOnce(opts) {
   });
 }
 
-/** 流式请求，直接返回上游 IncomingMessage（调用方自己消费 SSE） */
+/** 流式请求，返回上游流（IncomingMessage 或 sidecar 包装对象），调用方自己消费 SSE */
 function requestStream(opts) {
-  const { base = DEFAULT_BASE, method = 'POST', path, sessionKey, body, timeoutMs = 300000, extraHeaders, cookieHeader } = opts;
-  const u = new URL(path, base);
+  const { base = DEFAULT_BASE, method = 'POST', path: reqPath, sessionKey, body, timeoutMs = 300000, extraHeaders, cookieHeader } = opts;
+  const u = new URL(reqPath, base);
   const isHttps = u.protocol === 'https:';
   const payload = body == null ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
 
@@ -138,6 +252,20 @@ function requestStream(opts) {
   });
   if (payload) headers['content-length'] = payload.length;
 
+  if (isHttps && checkSidecar()) {
+    return sidecarStream({
+      method,
+      url: u.toString(),
+      headers,
+      body: payload ? payload.toString('utf8') : null,
+      timeout: Math.max(10, Math.ceil(timeoutMs / 1000)),
+      stream: true,
+    }).catch(() => nodeRequestStream({ u, isHttps, method, headers, payload, timeoutMs }));
+  }
+  return nodeRequestStream({ u, isHttps, method, headers, payload, timeoutMs });
+}
+
+function nodeRequestStream({ u, isHttps, method, headers, payload, timeoutMs }) {
   return new Promise((resolve, reject) => {
     const req = (isHttps ? https : http).request(
       {
