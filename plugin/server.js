@@ -56,7 +56,11 @@ function linuxUA() {
   );
 }
 
+// 版本号（与 plugin.json 保持一致；guest 内没有 manifest 文件，故用常量）
+const PLUGIN_VERSION = process.env.CLAUDE_SCHEDULER_VERSION || '0.5.0';
+
 const CFG = {
+  version: PLUGIN_VERSION,
   port: 8787,
   claudeBase: process.env.CLAUDE_SCHEDULER_BASE || 'https://claude.ai',
   defaultModel: null,
@@ -544,7 +548,7 @@ function sessionKeyOf(input) {
 
 function buildSnapshot() {
   if (!pool) {
-    return { accounts: [], recent: [], proxy: { running: false, error: proxyError || '代理未启动' }, connection: null, stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 } };
+    return { accounts: [], recent: [], version: PLUGIN_VERSION, proxy: { running: false, error: proxyError || '代理未启动' }, connection: null, stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 } };
   }
   const snap = pool.snapshot();
   const connection = proxy
@@ -558,7 +562,7 @@ function buildSnapshot() {
     : null;
   const recent = proxy?.getRecent ? proxy.getRecent() : proxy?.recent ? proxy.recent.slice(-300).reverse() : [];
   // recent 必须放在顶层，前端读 data.recent；proxy 里不再重复塞 recent
-  return { ...snap, recent, egress: proxy?.egress?.snapshot ? proxy.egress.snapshot() : snap.egress, proxy: proxy ? { port: proxy.port, running: true, error: null } : { running: false, error: proxyError }, connection };
+  return { ...snap, version: PLUGIN_VERSION, recent, egress: proxy?.egress?.snapshot ? proxy.egress.snapshot() : snap.egress, proxy: proxy ? { port: proxy.port, running: true, error: null } : { running: false, error: proxyError }, connection };
 }
 
 /**

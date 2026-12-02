@@ -169,6 +169,12 @@ code { font-family: var(--mono); font-size: 12px; }
 .home-col .connection summary { padding: 12px 14px; }
 .home-col .connection-body { padding: 0 14px 14px; }
 
+
+/* 确认对话框 */
+.dlg-confirm { width: 400px; }
+.btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 85%, #000); border-color: color-mix(in srgb, var(--danger) 85%, #000); }
+
 @media (max-width: 900px) { .home-grid { grid-template-columns: minmax(0, 1fr); } }
 .panel { border: 1px solid var(--line); border-radius: var(--radius); }
 .connection { margin-bottom: 28px; }

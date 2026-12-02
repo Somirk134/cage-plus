@@ -752,7 +752,7 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
 
     try {
       if (path === '/pool/status') {
-        return sendJson(res, 200, { ...pool.snapshot(), recent: getRecent() });
+        return sendJson(res, 200, { ...pool.snapshot(), version: cfg.version || null, egress: egress.snapshot(), recent: getRecent() });
       }
       if (path === '/pool/health') {
         return sendJson(res, 200, { ok: true, accounts: accounts.length });

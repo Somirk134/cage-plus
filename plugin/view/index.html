@@ -11,7 +11,7 @@
 <main class="wrap">
   <header class="head">
     <div>
-      <div class="head-title"><h1>Claude 账号调度器</h1><span class="version">0.2</span></div>
+      <div class="head-title"><h1>Claude 账号调度器</h1><span class="version" id="plugin-version">—</span></div>
       <p class="subtitle"><span class="dot" id="proxy-dot" aria-hidden="true"></span><span id="proxy-label">正在连接调度服务</span><span class="separator">·</span><span id="sync-time">等待同步</span></p>
     </div>
     <div class="head-actions">
@@ -127,6 +127,14 @@
   </section>
   <p class="note" id="note" aria-live="polite"></p>
 </main>
+
+<dialog class="dlg dlg-confirm" id="dlg-confirm" aria-labelledby="confirm-title">
+  <div class="dlg-form">
+    <div class="dialog-head"><h2 id="confirm-title">确认</h2><button type="button" class="icon-btn" id="confirm-close" aria-label="关闭"><span data-icon="close"></span></button></div>
+    <p class="dlg-hint" id="confirm-message"></p>
+    <div class="dlg-actions"><button type="button" class="btn" id="confirm-cancel">取消</button><button type="button" class="btn btn-primary" id="confirm-ok">确定</button></div>
+  </div>
+</dialog>
 
 <dialog class="dlg" id="dlg-add" aria-labelledby="add-title">
   <form class="dlg-form" id="form-add">

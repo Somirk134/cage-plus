@@ -90,6 +90,29 @@ function node(tag, cls, text) {
   if (text != null) e.textContent = text;
   return e;
 }
+// 页内确认对话框（沙箱 iframe 里 window.confirm / ui/confirm 都可能不可用）
+function confirmBox(title, message, danger = false) {
+  return new Promise((resolve) => {
+    const dlg = $('dlg-confirm');
+    $('confirm-title').textContent = title || '确认';
+    $('confirm-message').textContent = message || '';
+    const ok = $('confirm-ok');
+    ok.classList.toggle('btn-danger', Boolean(danger));
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      ok.onclick = null; $('confirm-cancel').onclick = null; $('confirm-close').onclick = null;
+      try { dlg.close(); } catch { /* ignore */ }
+      resolve(value);
+    };
+    ok.onclick = () => done(true);
+    $('confirm-cancel').onclick = () => done(false);
+    $('confirm-close').onclick = () => done(false);
+    dlg.oncancel = (e) => { e.preventDefault(); done(false); };
+    try { dlg.showModal(); } catch { done(false); }
+  });
+}
 async function notify(message, tone = 'info') {
   try { await request('ui/notify', { message, tone }); } catch { /* ignore */ }
 }
@@ -562,6 +585,14 @@ function render(data) {
   if (activeTab === 'requests') renderRequestLogs(recent);
   else renderEvents(data.events || []);
   $('log-summary').textContent = `${fmtNum(st.requests)} 次累计账号尝试 · ${fmtNum(st.rejects)} 次未完成`;
+  // 校正 tab 高亮与页面可见性（避免外部因素导致状态漂移）
+  document.querySelectorAll('.top-tab[data-page]').forEach((t) => {
+    const on = t.dataset.page === currentPage;
+    t.classList.toggle('active', on);
+    t.setAttribute('aria-selected', String(on));
+  });
+  document.querySelectorAll('.page[data-page]').forEach((p) => { p.hidden = p.dataset.page !== currentPage; });
+  if (data.version) $('plugin-version').textContent = data.version;
   $('sync-time').textContent = `刚刚同步 ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
   $('note').textContent = '';
 }
@@ -598,7 +629,7 @@ async function doSetEnabled(name, enabled) {
   finally { if (toggle) toggle.disabled = false; }
 }
 async function doRemove(name) {
-  if (!window.confirm(`确定从调度池移除「${name}」？`)) return;
+  if (!(await confirmBox('移除账号', `确定从调度池移除「${name}」？账号的 sessionKey 会一并删除。`, true))) return;
   try {
     await callTool('scheduler_remove_account', { name });
     setNotice(`已移除「${name}」`);
@@ -619,9 +650,21 @@ async function doUsage(button) {
   setBusy(button, true, '读取中…');
   try {
     const result = await callTool('scheduler_usage', {});
-    const readings = (result.results || []).filter((x) => x.ok && x.quota?.hasReadings).length;
+    const readings = (result.results || []).filter((x) => x.ok && (x.quota?.fiveHour || x.quota?.fiveDay || x.quota?.sevenDay)).length;
     const total = (result.results || []).length;
-    setNotice(total ? `用量已刷新：${readings}/${total} 个账号取得上游读数` : '没有可检查的账号', readings ? 'success' : 'error');
+    const list = result.results || [];
+    const probed = list.filter((x) => x.probed).length;
+    const failed = list.filter((x) => !x.ok);
+    let detail;
+    if (readings) {
+      detail = `用量已刷新：${readings}/${total} 个账号取得读数${probed ? `（${probed} 个通过探测消息获取）` : ''}`;
+      if (failed.length) detail += `；${failed.map((x) => x.name).join('、')} 未取得读数`;
+    } else if (!total) {
+      detail = '没有可检查的账号';
+    } else {
+      detail = `上游未返回用量读数：${failed.map((x) => `${x.name}（${x.errorText || x.error || '无读数'}）`).join('；')}`;
+    }
+    setNotice(detail, readings ? 'success' : 'error');
   } catch (e) { setNotice(e.message, 'error'); }
   finally { setBusy(button, false); await refresh(); }
 }
@@ -670,7 +713,7 @@ async function doBrowserLogin(button) {
 }
 function openAdd() { $('dlg-add').showModal(); $('f-name').value = ''; $('f-key').value = ''; $('dlg-msg').textContent = ''; $('btn-browser-login').focus(); }
 async function doClearLogs(button) {
-  if (!window.confirm('清空最近调用记录和调度事件？账号用量统计会保留。')) return;
+  if (!(await confirmBox('清空调用记录', '清空最近调用记录和调度事件？账号用量统计会保留。', true))) return;
   setBusy(button, true, '清理中…');
   try {
     await callTool('scheduler_clear_logs', {});
@@ -743,10 +786,10 @@ $('log-account').onchange = () => { if (activeTab === 'requests') renderRequestL
 $('log-status').onchange = () => { if (activeTab === 'requests') renderRequestLogs(snapshot?.recent || []); };
 
 // 页面 Tab 切换（首页/账号列表/调用记录）
-document.querySelectorAll('[data-page]').forEach((tab) => tab.onclick = () => {
+document.querySelectorAll('.top-tab[data-page]').forEach((tab) => tab.onclick = () => {
   currentPage = tab.dataset.page;
-  document.querySelectorAll('[data-page]').forEach((t) => { t.classList.toggle('active', t === tab); t.setAttribute('aria-selected', String(t === tab)); });
-  document.querySelectorAll('.page').forEach((p) => { p.hidden = p.dataset.page !== currentPage; });
+  document.querySelectorAll('.top-tab[data-page]').forEach((t) => { t.classList.toggle('active', t === tab); t.setAttribute('aria-selected', String(t === tab)); });
+  document.querySelectorAll('.page[data-page]').forEach((p) => { p.hidden = p.dataset.page !== currentPage; });
 });
 
 // 日志子 Tab 切换（请求/调度事件）
