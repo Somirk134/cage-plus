@@ -370,7 +370,7 @@ function sessionKeyOf(input) {
 
 function buildSnapshot() {
   if (!pool) {
-    return { accounts: [], proxy: { running: false, error: proxyError || '代理未启动', recent: [] }, connection: null, stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 } };
+    return { accounts: [], recent: [], proxy: { running: false, error: proxyError || '代理未启动' }, connection: null, stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 } };
   }
   const snap = pool.snapshot();
   const connection = proxy
@@ -383,7 +383,8 @@ function buildSnapshot() {
       }
     : null;
   const recent = proxy?.getRecent ? proxy.getRecent() : proxy?.recent ? proxy.recent.slice(-300).reverse() : [];
-  return { ...snap, proxy: proxy ? { port: proxy.port, running: true, error: null, recent } : { running: false, error: proxyError, recent: [] }, connection };
+  // recent 必须放在顶层，前端读 data.recent；proxy 里不再重复塞 recent
+  return { ...snap, recent, proxy: proxy ? { port: proxy.port, running: true, error: null } : { running: false, error: proxyError }, connection };
 }
 
 /**
