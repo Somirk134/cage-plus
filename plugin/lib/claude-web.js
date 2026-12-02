@@ -276,11 +276,21 @@ async function bootstrap(sessionKey, opts = {}) {
     ok: true,
     orgUuid: org.uuid,
     orgName: org.name || '',
-    plan: org.billing_type || org.plan || pick.organization?.subscription?.plan || 'free',
+    plan: normalizePlan(org.billing_type || org.plan || pick.organization?.subscription?.plan),
     capabilities: org.capabilities || [],
     email: data.account.email_address || '',
     memberships: memberships.length,
   };
+}
+
+/** 归一化套餐名：免费账号的 billing_type 是 "none"，统一显示为 free */
+function normalizePlan(raw) {
+  const p = String(raw || '').toLowerCase().trim();
+  if (!p || p === 'none' || p === 'free' || p === 'free_tier' || p === 'freemium') return 'free';
+  if (p === 'standard') return 'standard';
+  if (p === 'pro' || p === 'professional') return 'pro';
+  if (p === 'max' || p === 'business' || p === 'enterprise') return 'max';
+  return String(raw);
 }
 
 /** Read-only quota lookup. Free accounts may legitimately return null windows. */

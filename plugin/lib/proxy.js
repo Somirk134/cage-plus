@@ -3,7 +3,7 @@
 const http = require('node:http');
 const { URL } = require('node:url');
 
-const { log, sleep, nowSec, humanDuration } = require('./util');
+const { log, sleep, nowSec, humanDuration, writeJsonAtomic } = require('./util');
 const cw = require('./claude-web');
 const { toWebPayload, WebStreamParser, sse, messageStart, estimateTokens, systemToText, flattenContent } = require('./transform');
 const { Pool } = require('./pool');
@@ -57,7 +57,7 @@ function readRawStream(upstream) {
 
 /* -------------------------------------------------------------------------- */
 
-function createServer(cfg, accounts, stateFile) {
+function createServer(cfg, accounts, stateFile, accountsFile = null) {
   // 让上游看到的 UA / 语言和账号登录环境一致
   cw.setHeaderProfile({ userAgent: cfg.userAgent, acceptLanguage: cfg.acceptLanguage });
 
@@ -731,11 +731,18 @@ function createServer(cfg, accounts, stateFile) {
           const r = await cw.bootstrap(a.sessionKey, cookieOpts(a)).catch((e) => ({ ok: false, error: e.message }));
           if (r.ok) {
             pool.revive(a.name);
+            if (r.orgUuid) a.orgUuid = r.orgUuid;
+            if (r.email) a.email = r.email;
+            if (r.orgName) a.orgName = r.orgName;
+            if (r.plan) a.plan = r.plan;
             results.push({ name: a.name, ok: true, plan: r.plan, org: r.orgName, email: r.email });
           } else {
             if (r.kind === 'invalid_cookie' || r.kind === 'banned') pool.noteDead(a.name, r.kind);
             results.push({ name: a.name, ok: false, error: r.error || r.kind });
           }
+        }
+        if (accountsFile) {
+          try { writeJsonAtomic(accountsFile, { accounts }); } catch { /* 保存失败不影响返回 */ }
         }
         return sendJson(res, 200, { ok: true, results });
       }

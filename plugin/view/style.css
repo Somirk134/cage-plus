@@ -84,10 +84,12 @@ code { font-family: var(--mono); font-size: 12px; }
 .btn-primary:hover:not(:disabled) { background: color-mix(in srgb, var(--button) 87%, var(--paper)); border-color: var(--button); }
 .btn-block { width: 100%; justify-content: center; padding: 11px 13px; font-size: 13.5px; }
 .icon-btn { padding: 7px; min-width: 32px; }
-.btn-text { border: 0; background: transparent; padding: 6px 7px; font-size: 12px; color: var(--muted); border-radius: 5px; display: inline-flex; align-items: center; gap: 6px; }
-.btn-text:hover:not(:disabled) { background: var(--hover, var(--chrome)); color: var(--ink); }
+.btn-text { border: 1px solid var(--line); background: var(--chrome); padding: 6px 11px; font-size: 12px; color: var(--ink); border-radius: 7px; display: inline-flex; align-items: center; gap: 6px; font-weight: 500; transition: background .15s, border-color .15s; }
+.btn-text:hover:not(:disabled) { background: var(--hover, var(--chrome)); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.btn-text:active:not(:disabled) { transform: scale(.97); }
 .btn-text svg { width: 15px; height: 15px; }
-.btn-text.danger:hover { color: var(--danger); }
+.btn-text.danger { color: var(--danger); }
+.btn-text.danger:hover { border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); background: color-mix(in srgb, var(--danger) 8%, var(--chrome)); }
 .spinner { width: 14px; height: 14px; border: 2px solid color-mix(in srgb, currentColor 30%, transparent); border-top-color: currentColor; border-radius: 50%; animation: spin .7s linear infinite; flex: none; }
 .btn.loading .spinner { display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }

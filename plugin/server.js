@@ -125,7 +125,7 @@ function startProxy() {
   for (let attempt = 0; attempt < 10; attempt++) {
     const candidate = port + attempt;
     try {
-      const inst = createServer(CFG, accounts, STATE_FILE);
+      const inst = createServer(CFG, accounts, STATE_FILE, ACCOUNTS_FILE);
       const server = inst.server;
       // 同步绑定，捕获端口占用
       server.listen(candidate, '0.0.0.0');
@@ -457,12 +457,18 @@ async function performAutodetect(requestedName) {
   pool.state.accounts[name] = { status: 'ready' };
   saveAccounts(accounts);
   log('ok', `自动检测到账号 ${name}（${email || orgUuid}）已加入池子`);
+
+  // 自动探测用量：发一条最小的 "Hi" 消息触发 message_limit，获取 5h/7d 读数
+  probeUsage(acct).catch(() => null).then((r) => {
+    if (r?.ok) log('ok', `账号 ${name} 用量探测成功`);
+  });
+
   return { ok: true, name, email, org: orgUuid };
 }
 
 let usageRefresh = null;
 
-async function refreshUsage(name) {
+async function refreshUsage(name, probe = false) {
   if (!pool) return [{ ok: false, error: '代理未启动' }];
   if (usageRefresh) await usageRefresh;
   const selected = name ? accounts.filter((account) => account.name === name) : accounts.filter((account) => !account.disabled);
@@ -472,13 +478,24 @@ async function refreshUsage(name) {
     for (const account of selected) {
       try {
         const result = await cw.getUsage(account.sessionKey, account.orgUuid, account.cookieHeader ? { cookieHeader: account.cookieHeader } : {});
-        if (!result || result.ok === false) {
-          results.push({ name: account.name, ok: false, error: result?.error || result?.kind || '没有用量读数' });
+        const quota = result?.quota || result;
+        const hasReadings = Boolean(quota?.hasReadings || quota?.fiveHour || quota?.sevenDay || quota?.five_hour || quota?.seven_day);
+        if (result && result.ok && hasReadings) {
+          pool.setQuota(account.name, quota);
+          results.push({ name: account.name, ok: true, quota: pool.info(account.name).quota || null });
           continue;
         }
-        const quota = result.quota || result;
-        pool.setQuota(account.name, quota);
-        results.push({ name: account.name, ok: true, quota: pool.info(account.name).quota || null });
+        // GET /usage 无读数（免费档常见）：如果允许探测，发一条最小 "Hi" 触发 message_limit
+        if (probe) {
+          const probed = await probeUsage(account).catch(() => ({ ok: false, error: '探测失败' }));
+          if (probed?.ok && (probed.quota?.fiveHour || probed.quota?.sevenDay)) {
+            results.push({ name: account.name, ok: true, quota: probed.quota, probed: true });
+            continue;
+          }
+          results.push({ name: account.name, ok: false, probed: true, error: probed?.error || '仍无用量读数（免费档有时不返回）' });
+          continue;
+        }
+        results.push({ name: account.name, ok: false, error: result?.error || result?.kind || '没有用量读数' });
       } catch (error) {
         results.push({ name: account.name, ok: false, error: error.message });
       }
@@ -493,6 +510,86 @@ async function refreshUsage(name) {
 const usageRefreshTimer = setInterval(() => { refreshUsage().catch((error) => log('warn', `用量刷新失败: ${error.message}`)); }, 15 * 60 * 1000);
 usageRefreshTimer.unref?.();
 setImmediate(() => { refreshUsage().catch((error) => log('warn', `用量刷新失败: ${error.message}`)); });
+
+// cookie 自动续期：定期从浏览器读新鲜 cookie（含 cf_clearance），更新池子里账号的 cookieHeader。
+// cf_clearance 约 30~60 分钟过期，所以每 10 分钟刷一次，保证调度器始终持有有效通行证。
+const cookieRefreshTimer = setInterval(() => {
+  try {
+    const updated = refreshCookiesFromBrowser();
+    if (updated) log('ok', `cookie 自动续期：更新了 ${updated} 个账号`);
+  } catch (e) {
+    log('warn', `cookie 续期失败: ${e.message}`);
+  }
+}, 10 * 60 * 1000);
+cookieRefreshTimer.unref?.();
+
+/**
+ * 用量探测：发一条最小的 "Hi" 消息，从响应里的 message_limit 事件解析用量读数。
+ * 只在有完整 cookie（含 cf_clearance）时可靠；无 cookie 时尝试也失败无害。
+ */
+async function probeUsage(account) {
+  if (!pool || !account || !account.sessionKey) return { ok: false, error: '账号无效' };
+  const opts = account.cookieHeader ? { cookieHeader: account.cookieHeader } : {};
+  let conv = null;
+  try {
+    conv = await cw.createConversation(account.sessionKey, account.orgUuid, opts);
+    if (!conv.ok) return { ok: false, error: conv.error || '建会话失败' };
+    const payload = {
+      prompt: '\n\nHuman: Hi\n\nAssistant:',
+      timezone: CFG.timezone,
+      attachments: [],
+      files: [],
+      rendering_mode: 'messages',
+    };
+    const upstream = await cw.startCompletion(account.sessionKey, account.orgUuid, conv.uuid, payload, opts);
+    const status = upstream.statusCode;
+    let raw = '';
+    upstream.setEncoding('utf8');
+    upstream.on('data', (c) => { raw += c; });
+    await new Promise((resolve) => {
+      upstream.on('end', resolve);
+      upstream.on('error', resolve);
+      upstream.on('aborted', resolve);
+      upstream.on('close', resolve);
+    });
+    cw.deleteConversation(account.sessionKey, account.orgUuid, conv.uuid, opts).catch(() => {});
+    if (status !== 200) {
+      return { ok: false, error: `探测消息 HTTP ${status}` };
+    }
+    const { normalizeUsagePayload } = require('./lib/usage');
+    let quota = null;
+    const reader = cw.createSseReader((ev) => {
+      if (ev.type === 'message_limit') quota = normalizeUsagePayload(ev, 'response');
+    });
+    reader.feed(raw);
+    reader.flush();
+    if (quota) {
+      pool.setQuota(account.name, quota);
+      return { ok: true, quota: pool.info(account.name).quota || null };
+    }
+    return { ok: true, quota: null, note: '未收到用量读数（免费档有时不返回）' };
+  } catch (e) {
+    if (conv?.ok) cw.deleteConversation(account.sessionKey, account.orgUuid, conv.uuid, opts).catch(() => {});
+    return { ok: false, error: e.message };
+  }
+}
+
+/** 用浏览器当前的完整 cookie 刷新池子里账号的 cookieHeader（自动续期） */
+function refreshCookiesFromBrowser() {
+  const det = detectBrowserAccount();
+  if (!det.ok || !det.cookieHeader) return 0;
+  let updated = 0;
+  for (const account of accounts) {
+    if (account.sessionKey && (account.sessionKey === det.sessionKey || account.sessionKey === det.sessionKeyV3)) {
+      if (account.cookieHeader !== det.cookieHeader) {
+        account.cookieHeader = det.cookieHeader;
+        updated++;
+      }
+    }
+  }
+  if (updated) saveAccounts(accounts);
+  return updated;
+}
 
 // 启动兜底：池子为空时自动检测一次浏览器登录的账号，
 // 这样 reload 或重启后无需手动点「自动检测」。
@@ -544,7 +641,11 @@ async function callTool(name, args) {
       if (!key) return errResult('sessionKey 无效，应以 sk-ant-sid01- 开头');
       if (accounts.some((a) => a.name === name)) return errResult(`账号 "${name}" 已存在`);
 
-      const boot = await cw.bootstrap(key).catch((e) => ({ ok: false, error: e.message }));
+      // 尝试从浏览器读完整 cookie：如果浏览器里登录的 sessionKey 与手动粘贴的一致，带上 cf_clearance 等完整 cookie
+      const det = detectBrowserAccount();
+      const matchCookie = det.ok && (det.sessionKey === key || det.sessionKeyV3 === key) ? det.cookieHeader : null;
+
+      const boot = await cw.bootstrap(key, matchCookie ? { cookieHeader: matchCookie } : {}).catch((e) => ({ ok: false, error: e.message }));
       if (!boot.ok) {
         return errResult(`校验失败：${boot.error || boot.kind}（确认这个 cookie 还能在 claude.ai 正常对话）`);
       }
@@ -552,6 +653,7 @@ async function callTool(name, args) {
       const acct = {
         name,
         sessionKey: key,
+        cookieHeader: matchCookie,
         orgUuid: boot.orgUuid || '',
         orgName: boot.orgName || '',
         email: boot.email || '',
@@ -563,10 +665,18 @@ async function callTool(name, args) {
       accounts.push(acct);
       pool.state.accounts[name] = { status: 'ready' };
       saveAccounts(accounts);
-      log('ok', `账号 ${name} 已添加（${boot.email || boot.orgUuid}）`);
+      log('ok', `账号 ${name} 已添加（${boot.email || boot.orgUuid}）${matchCookie ? '（已带完整 cookie）' : ''}`);
+
+      // 自动探测用量：发一条最小的 "Hi" 消息触发 message_limit，获取 5h/7d 读数
+      let quotaResult = null;
+      if (matchCookie) {
+        quotaResult = await probeUsage(acct).catch(() => null);
+        if (quotaResult?.ok) log('ok', `账号 ${name} 用量探测成功`);
+      }
+
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ok: true, email: boot.email, org: boot.orgUuid }) }],
-        structuredContent: { ok: true, email: boot.email, org: boot.orgUuid },
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, email: boot.email, org: boot.orgUuid, plan: boot.plan, probed: Boolean(quotaResult?.ok) }) }],
+        structuredContent: { ok: true, email: boot.email, org: boot.orgUuid, plan: boot.plan, probed: Boolean(quotaResult?.ok) },
       };
     }
 
@@ -628,7 +738,8 @@ async function callTool(name, args) {
     }
 
     case 'scheduler_usage': {
-      const results = await refreshUsage(String(args.name || '').trim() || null);
+      // 手动刷新才探测（发最小 "Hi" 触发 message_limit），定时器自动刷新不探测
+      const results = await refreshUsage(String(args.name || '').trim() || null, true);
       const result = { ok: results.every((item) => item.ok), results };
       return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
     }
