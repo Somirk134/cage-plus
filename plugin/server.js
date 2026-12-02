@@ -57,7 +57,7 @@ function linuxUA() {
 }
 
 // 版本号（与 plugin.json 保持一致；guest 内没有 manifest 文件，故用常量）
-const PLUGIN_VERSION = process.env.CLAUDE_SCHEDULER_VERSION || '0.5.0';
+const PLUGIN_VERSION = process.env.CLAUDE_SCHEDULER_VERSION || '0.5.1';
 
 const CFG = {
   version: PLUGIN_VERSION,
@@ -71,7 +71,8 @@ const CFG = {
   maxRetries: 4,
   allSpentPolicy: 'hold',
   holdMaxMs: 300000,
-  minGapMs: 3000,
+  minGapMs: 3000,          // 同账号最小间隔
+  globalMinGapMs: 6000,    // 全局最小间隔（同出口 IP 共享限流，必须全局节流）
   maxConcurrent: 2,
   apiKey: null,
   // 上下文压缩：避免历史越滚越长、切号时重复投喂完整上下文
@@ -727,6 +728,15 @@ setImmediate(async () => {
  */
 async function probeUsage(account) {
   if (!pool || !account || !account.sessionKey) return { ok: false, error: '账号无效' };
+  // 冷却中的账号不发探测消息：既浪费额度，也会把冷却时间越拖越长
+  if (account.name && pool.status(account.name) === 'cooling') {
+    return { ok: false, skipped: true, error: '账号冷却中，跳过探测' };
+  }
+  // 刚被上游限流时不要发探测消息：会把冷却越拖越长
+  const lastLimit = Number(pool.state.pacing?.lastLimitAt) || 0;
+  if (lastLimit && Math.floor(Date.now() / 1000) - lastLimit < 120) {
+    return { ok: false, skipped: true, error: '上游刚限流，跳过探测以免加重' };
+  }
   const opts = account.cookieHeader ? { cookieHeader: account.cookieHeader } : {};
   let conv = null;
   try {

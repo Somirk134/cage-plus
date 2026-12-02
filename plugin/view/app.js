@@ -593,6 +593,11 @@ function render(data) {
   });
   document.querySelectorAll('.page[data-page]').forEach((p) => { p.hidden = p.dataset.page !== currentPage; });
   if (data.version) $('plugin-version').textContent = data.version;
+  const pacing = data.pacing || {};
+  if (pacing.gapMs) {
+    const g = Math.round(pacing.gapMs / 1000);
+    $('pacing-label').textContent = `节流 ${g}s/次${g >= 30 ? '（上游限流中）' : ''}`;
+  }
   $('sync-time').textContent = `刚刚同步 ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
   $('note').textContent = '';
 }

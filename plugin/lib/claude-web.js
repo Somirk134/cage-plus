@@ -311,22 +311,43 @@ function classifyError(status, bodyText) {
   return 'unknown';
 }
 
-/** 免费档限流后大概多久恢复：优先读 Retry-After，否则给个保守默认 */
+/**
+ * 区分两类 429：
+ *  - quota：真正的额度耗尽（会提示 message limit / usage limit / out of messages 等），
+ *           应该按 upstream 给的 resetsAt 长时间冷却。
+ *  - burst：短时突发限流（"Rate limited. Please try again later." / too many requests），
+ *           只需要短退避（几十秒），用 resetsAt 会把账号白白挂起一小时。
+ */
+function rateLimitKind(bodyText) {
+  const t = (bodyText || '').toLowerCase();
+  if (/message limit|usage limit|out of messages|reached your|you've hit|free plan limit|limit reached|over limit/.test(t)) {
+    return 'quota';
+  }
+  return 'burst';
+}
+
+/** 限流后冷却时长：quota 用 resetsAt/兜底长冷却，burst 只做短退避 */
 function cooldownFromResponse(headers, bodyText, fallbackSec = 1800) {
+  const kind = rateLimitKind(bodyText);
   const ra = headers?.['retry-after'];
   if (ra) {
     const n = Number(ra);
-    if (Number.isFinite(n) && n > 0) return Math.min(n, 6 * 3600);
+    if (Number.isFinite(n) && n > 0) return Math.min(n, kind === 'burst' ? 300 : 6 * 3600);
     const d = Date.parse(ra);
-    if (!Number.isNaN(d)) return Math.max(1, Math.min(Math.floor((d - Date.now()) / 1000), 6 * 3600));
+    if (!Number.isNaN(d)) {
+      const sec = Math.max(1, Math.floor((d - Date.now()) / 1000));
+      return Math.min(sec, kind === 'burst' ? 300 : 6 * 3600);
+    }
   }
   const m = /(?:try again|retry|reset)[^0-9]{0,20}(\d+)\s*(second|minute|hour)/i.exec(bodyText || '');
   if (m) {
     const n = Number(m[1]);
     const unit = m[2].toLowerCase();
     const mult = unit.startsWith('sec') ? 1 : unit.startsWith('min') ? 60 : 3600;
-    return Math.min(n * mult, 6 * 3600);
+    return Math.min(n * mult, kind === 'burst' ? 300 : 6 * 3600);
   }
+  // burst 默认 60 秒退避；quota 用调用方给的兜底（默认 30 分钟）
+  if (kind === 'burst') return Math.min(fallbackSec, 60);
   return fallbackSec;
 }
 
@@ -542,6 +563,7 @@ module.exports = {
   deleteConversation,
   classifyError,
   cooldownFromResponse,
+  rateLimitKind,
   createSseReader,
   requestOnce,
   CHROME_UA,

@@ -35,6 +35,7 @@ class Pool {
       usageEvents: [],
       circuit: { status: 'closed', openedAt: 0, anomalyCount: 0, windowStart: 0, anomalyAccounts: [] },
       egress: { status: 'unknown', lastIp: null, expectedIp: null, lastCheckAt: 0, failStreak: 0, trippedAt: 0, reason: null, history: [] },
+      pacing: { gapMs: null, lastLimitAt: 0 },
       stats: { requests: 0, switches: 0, rateLimited: 0, dead: 0, rejects: 0 },
     };
     this.sticky = new Map(); // stickyKey -> accountName，同一会话钉在同一账号，保 prompt cache
@@ -75,6 +76,7 @@ class Pool {
       this.state.circuit = { ...this.state.circuit, ...saved.circuit };
       this.state.circuit.anomalyAccounts = Array.isArray(saved.circuit.anomalyAccounts) ? saved.circuit.anomalyAccounts.slice() : [];
     }
+    if (saved.pacing && typeof saved.pacing === 'object') this.state.pacing = { ...this.state.pacing, ...saved.pacing };
     if (saved.egress && typeof saved.egress === 'object') {
       this.state.egress = { ...this.state.egress, ...saved.egress };
       if (!Array.isArray(this.state.egress.history)) this.state.egress.history = [];

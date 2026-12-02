@@ -130,10 +130,16 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
   }
 
   function cooldownFor(name, headers, text) {
-    const raw = pool.info(name).quota?.fiveHour?.resetsAt;
-    const reset = typeof raw === 'number' ? (raw > 1e12 ? raw / 1000 : raw) : Date.parse(raw || '') / 1000;
-    const wait = reset - nowSec();
-    if (Number.isFinite(wait) && wait > 0) return Math.max(1, Math.min(Math.ceil(wait), 6 * 3600));
+    const kind = cw.rateLimitKind(text);
+    // 只有「配额真正耗尽」才按 5h 窗口的 resetsAt 长时间冷却；
+    // 突发限流（Rate limited. Please try again later.）只用几十秒退避，
+    // 否则明明只用了 9% 也会被挂起一小时。
+    if (kind === 'quota') {
+      const raw = pool.info(name).quota?.fiveHour?.resetsAt;
+      const reset = typeof raw === 'number' ? (raw > 1e12 ? raw / 1000 : raw) : Date.parse(raw || '') / 1000;
+      const wait = reset - nowSec();
+      if (Number.isFinite(wait) && wait > 0) return Math.max(1, Math.min(Math.ceil(wait), 6 * 3600));
+    }
     return cw.cooldownFromResponse(headers, text, cfg.defaultCooldownSec);
   }
 
@@ -157,6 +163,36 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
     inFlight = Math.max(0, inFlight - 1);
     const next = waiters.shift();
     if (next) next();
+  }
+
+  // 自适应全局限速：
+  // 所有账号共用同一出口 IP，claude.ai 的短时限流是 IP 级的，只做"同账号间隔"没意义。
+  // 这里维护一个全局间隔：撞 429 就翻倍（最多 120s），成功就逐步回落（最低 5s），
+  // 自动收敛到当前账号/IP 能承受的可持续频率。
+  const MIN_GAP_MS = Math.max(1000, cfg.globalMinGapMs ?? 5000);
+  const MAX_GAP_MS = Math.max(MIN_GAP_MS, cfg.globalMaxGapMs ?? 120000);
+  let adaptiveGapMs = Math.max(MIN_GAP_MS, Math.min(MAX_GAP_MS, Number(pool.state.pacing?.gapMs) || MIN_GAP_MS));
+  let lastGlobalHit = 0;
+
+  function slowdownOnRateLimit() {
+    const prev = adaptiveGapMs;
+    adaptiveGapMs = Math.min(MAX_GAP_MS, Math.round(adaptiveGapMs * 2));
+    if (adaptiveGapMs !== prev) log('warn', `上游限流：全局间隔 ${Math.round(prev / 1000)}s → ${Math.round(adaptiveGapMs / 1000)}s`);
+    pool.state.pacing = { gapMs: adaptiveGapMs, lastLimitAt: nowSec() };
+    pool.save();
+  }
+  function speedupOnSuccess() {
+    if (adaptiveGapMs > MIN_GAP_MS) {
+      adaptiveGapMs = Math.max(MIN_GAP_MS, Math.round(adaptiveGapMs * 0.8));
+      pool.state.pacing = { gapMs: adaptiveGapMs, lastLimitAt: pool.state.pacing?.lastLimitAt || 0 };
+      pool.save();
+    }
+  }
+
+  async function honorGlobalGap() {
+    const wait = lastGlobalHit + adaptiveGapMs - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastGlobalHit = Date.now();
   }
 
   /** 保证同一账号两次请求至少隔 minGapMs */
@@ -368,6 +404,7 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
     }
 
     let heldMs = 0;
+    let burstRetries = 0;
 
     for (let attempt = 0; attempt <= cfg.maxRetries + 2; attempt++) {
       tried.add(account);
@@ -377,6 +414,7 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
       // 会话亲和：把 stickyKey 绑定到当前尝试的账号，成功则保持，撞线则解除
       pool.bindSticky(stickyKey, account);
 
+      await honorGlobalGap();
       await honorGap(account);
       if (request.done || !request.begin(account)) return;
       pool.state.stats.requests++;
@@ -399,9 +437,25 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
         updateQuota(account, conv.error);
         request.finishAttempt(conv.kind === 'rate_limited' ? 'rate_limited' : 'error', conv.error || conv.kind || 'create_failed', { httpStatus: conv.status || 0 });
         if (conv.kind === 'rate_limited') {
-          // 正常限流：只冷却单账号，不触发熔断
+          const limitKind = cw.rateLimitKind(conv.error);
+          const waitSec = cooldownFor(account, {}, conv.error);
+          if (limitKind === 'burst') {
+            slowdownOnRateLimit();
+            if (burstRetries < 1) {
+              burstRetries++;
+              log('warn', `${account} 建会话突发限流，按全局间隔退避后重试一次`);
+              tried.delete(account);
+              continue;
+            }
+            pool.state.stats.rejects++;
+            request.finish('rate_limited', 'burst_rate_limited', { httpStatus: 429 });
+            return sendJson(res, 429, {
+              type: 'error',
+              error: { type: 'rate_limit_error', message: 'claude-pool: 上游短时限流（同一出口 IP 共享），已自动退避仍受限，请稍后重试' },
+            }, { 'retry-after': '30' });
+          }
           pool.unbindSticky(stickyKey, account);
-          pool.noteRateLimited(account, cooldownFor(account, {}, conv.error), 'rate_limited');
+          pool.noteRateLimited(account, waitSec, 'rate_limited');
         } else if (conv.kind === 'invalid_cookie' || conv.kind === 'banned') {
           // 疑似封禁/凭据失效：标记 dead + 触发熔断观察，防连坐
           pool.unbindSticky(stickyKey, account);
@@ -442,7 +496,7 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
         request.finish(conv.kind === 'rate_limited' ? 'rate_limited' : 'error', conv.error || conv.kind || 'create_failed');
         return sendJson(res, 429, {
           type: 'error',
-          error: { type: 'rate_limit_error', message: `claude-pool: 所有账号都不可用 (${conv.kind || 'error'})` },
+          error: { type: 'rate_limit_error', message: `claude-pool: 所有账号当前都不可用（${conv.kind || 'error'}），请稍后重试` },
         }, { 'retry-after': String(relief || 60) });
       }
 
@@ -479,9 +533,31 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
         if (request.done) return;
 
         if (kind === 'rate_limited') {
-          // 正常限流：只冷却单账号，不触发熔断
+          const limitKind = cw.rateLimitKind(errText);
+          const waitSec = cooldownFor(account, upstream.headers, errText);
+          if (limitKind === 'burst') {
+            // 突发限流（IP 级）：指数退避重试同一账号，不标冷却、不换号。
+            // 换号只会把限流扩散到所有账号，造成"全部额度用完"的假象。
+            slowdownOnRateLimit();
+            if (burstRetries < 1) {
+              burstRetries++;
+              log('warn', `${account} 突发限流，按全局间隔退避后重试一次`);
+              tried.delete(account);
+              continue;
+            }
+            pool.state.stats.rejects++;
+            request.finish('rate_limited', 'burst_rate_limited', { httpStatus: 429 });
+            return sendJson(res, 429, {
+              type: 'error',
+              error: {
+                type: 'rate_limit_error',
+                message: 'claude-pool: 上游短时限流（同一出口 IP 共享），已自动退避 8 秒仍受限，请稍后重试',
+              },
+            }, { 'retry-after': '30' });
+          }
+          // 真正的额度耗尽：长冷却 + 换号
           pool.unbindSticky(stickyKey, account);
-          pool.noteRateLimited(account, cooldownFor(account, upstream.headers, errText), 'rate_limited');
+          pool.noteRateLimited(account, waitSec, 'rate_limited');
         } else if (kind === 'invalid_cookie' || kind === 'banned') {
           // 疑似封禁/凭据失效：标记 dead + 触发熔断观察，防连坐
           pool.unbindSticky(stickyKey, account);
@@ -523,7 +599,7 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
         request.finish(kind === 'rate_limited' ? 'rate_limited' : 'error', errText || kind);
         return sendJson(res, 429, {
           type: 'error',
-          error: { type: 'rate_limit_error', message: `claude-pool: 所有账号额度都用完了（${kind}）` },
+          error: { type: 'rate_limit_error', message: `claude-pool: 所有账号当前都被限流（${kind}），请稍后重试` },
         }, { 'retry-after': String(relief || 60) });
       }
 
@@ -582,6 +658,7 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
           pool.noteOk(account);
           // 半开试探成功 → 熔断恢复
           pool.noteCircuitSuccess();
+          speedupOnSuccess();
         }
         request.finish(status, error, { httpStatus: status === 'rate_limited' ? 429 : status === 'success' ? 200 : 502 });
         cw.deleteConversation(acc.sessionKey, acc.orgUuid, conv.uuid, cookieOpts(acc));
@@ -752,7 +829,7 @@ function createServer(cfg, accounts, stateFile, accountsFile = null) {
 
     try {
       if (path === '/pool/status') {
-        return sendJson(res, 200, { ...pool.snapshot(), version: cfg.version || null, egress: egress.snapshot(), recent: getRecent() });
+        return sendJson(res, 200, { ...pool.snapshot(), version: cfg.version || null, pacing: { gapMs: adaptiveGapMs, minMs: MIN_GAP_MS, maxMs: MAX_GAP_MS }, egress: egress.snapshot(), recent: getRecent() });
       }
       if (path === '/pool/health') {
         return sendJson(res, 200, { ok: true, accounts: accounts.length });
