@@ -143,13 +143,15 @@ function toWebPayload(body, opts = {}) {
 /* 响应方向：claude.ai SSE → Anthropic SSE                                     */
 /* -------------------------------------------------------------------------- */
 
-/** 从一个不断增长的文本里抠出完整的 ```tool_call 块 */
+/** 从一个不断增长的文本里抠出完整的 ```tool_call 块；解析失败的块保留原文供降级为正文 */
 function extractToolCalls(text) {
   const calls = [];
+  const failedBlocks = [];
   const re = /```tool_call\s*([\s\S]*?)```/g;
   let m;
   while ((m = re.exec(text)) !== null) {
     const raw = m[1].trim();
+    let parsed = false;
     try {
       const obj = JSON.parse(raw);
       if (obj && typeof obj.name === 'string') {
@@ -157,20 +159,29 @@ function extractToolCalls(text) {
           name: obj.name,
           input: obj.arguments ?? obj.input ?? {},
         });
+        parsed = true;
       }
     } catch {
-      // JSON 坏了就试着补一个右括号
+      /* 下面尝试补右括号 */
+    }
+    if (!parsed) {
+      // JSON 坏了就试着补一个右括号（模型常把最后一个 } 截断）
       try {
         const fixed = JSON.parse(raw + '}');
         if (fixed && typeof fixed.name === 'string') {
           calls.push({ name: fixed.name, input: fixed.arguments ?? {} });
+          parsed = true;
         }
       } catch {
-        /* 放弃这一块 */
+        /* 补括号也失败 */
       }
     }
+    if (!parsed) {
+      // 解析失败：保留原始块，降级为正文，避免工具调用内容丢失
+      failedBlocks.push(raw);
+    }
   }
-  return calls;
+  return { calls, failedBlocks };
 }
 
 /**
@@ -251,12 +262,16 @@ class WebStreamParser {
     if (this.finished) return { text: '', toolCalls: [] };
     this.finished = true;
 
-    const calls = extractToolCalls(this.toolText);
+    const { calls, failedBlocks } = extractToolCalls(this.toolText);
     let text = '';
     if (this.pending) {
       // 没闭合的围栏不是有效工具调用，当正文发出去
       text += this.pending;
       this.pending = '';
+    }
+    // 解析失败的工具调用块降级为正文，避免内容丢失（agent 至少能看到模型原始输出）
+    for (const block of failedBlocks) {
+      text += (text ? '\n\n' : '') + block;
     }
     this.holding = false;
     return { text, toolCalls: calls };
