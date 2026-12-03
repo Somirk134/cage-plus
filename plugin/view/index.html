@@ -11,7 +11,7 @@
 <main class="wrap">
   <header class="head">
     <div>
-      <div class="head-title"><h1>Claude 账号调度器</h1><span class="version" id="plugin-version">—</span></div>
+      <div class="head-title"><h1>Claude 账号调度器</h1><span class="version" id="plugin-version">—</span><button type="button" class="update-badge" id="btn-update" hidden></button></div>
       <p class="subtitle"><span class="dot" id="proxy-dot" aria-hidden="true"></span><span id="proxy-label">正在连接调度服务</span><span class="separator">·</span><span id="sync-time">等待同步</span><span class="separator">·</span><span id="pacing-label">节流 —</span></p>
     </div>
     <div class="head-actions">
@@ -83,6 +83,7 @@
             <button type="button" class="quick-btn" id="qa-probe"><span data-icon="refresh"></span><b>检查账号</b><small>验证 cookie 是否有效</small></button>
             <button type="button" class="quick-btn" id="qa-autodetect"><span data-icon="scan"></span><b>同步浏览器</b><small>从浏览器导入登录账号</small></button>
             <button type="button" class="quick-btn" id="qa-login"><span data-icon="plus"></span><b>浏览器登录</b><small>打开 claude.ai 登录新号</small></button>
+            <button type="button" class="quick-btn" id="qa-update"><span data-icon="download"></span><b>检查更新</b><small>从 Gitee Release 获取新版本</small></button>
           </div>
         </section>
       </div>

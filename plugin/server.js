@@ -22,6 +22,7 @@ const { log, sleep, nowSec, humanDuration, readJson, writeJsonAtomic } = require
 const cw = require('./lib/claude-web');
 const { Pool } = require('./lib/pool');
 const { createServer } = require('./lib/proxy');
+const updater = require('./lib/updater');
 
 /* -------------------------------------------------------------------------- */
 /* 状态目录与配置                                                             */
@@ -57,7 +58,7 @@ function linuxUA() {
 }
 
 // 版本号（与 plugin.json 保持一致；guest 内没有 manifest 文件，故用常量）
-const PLUGIN_VERSION = process.env.CLAUDE_SCHEDULER_VERSION || '0.5.1';
+const PLUGIN_VERSION = process.env.CLAUDE_SCHEDULER_VERSION || '0.6.0';
 
 const CFG = {
   version: PLUGIN_VERSION,
@@ -512,6 +513,21 @@ const TOOLS = [
     name: 'scheduler_reset_circuit',
     description: '复位账号熔断（清空异常计数），用于误触发后恢复调度。',
     inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_check_update',
+    description: '检查是否有新版本（读取项目 Release）。',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'scheduler_apply_update',
+    description: '下载并安装最新版本，完成后需要重新加载插件生效。',
+    inputSchema: {
+      type: 'object',
+      properties: { force: { type: 'boolean', description: '即使已是最新也强制重装' } },
+    },
     _meta: { ui: { visibility: ['app'] } },
   },
   {
@@ -998,6 +1014,39 @@ async function callTool(name, args) {
       return {
         content: [{ type: 'text', text: JSON.stringify(result) }],
         structuredContent: result,
+      };
+    }
+
+    case 'scheduler_check_update': {
+      const latest = await updater.fetchLatestRelease().catch((e) => ({ ok: false, error: e.message }));
+      if (!latest.ok) return errResult(latest.error);
+      const cmp = updater.compareVersions(latest.version, PLUGIN_VERSION);
+      const result = {
+        ok: true,
+        current: PLUGIN_VERSION,
+        latest: latest.version,
+        hasUpdate: cmp > 0,
+        name: latest.name,
+        notes: (latest.notes || '').slice(0, 4000),
+        publishedAt: latest.publishedAt,
+        asset: latest.asset,
+        repo: updater.REPO,
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+    }
+
+    case 'scheduler_apply_update': {
+      const r = await updater
+        .updateFromRelease(PLUGIN_VERSION, __dirname, { force: args.force === true })
+        .catch((e) => ({ ok: false, error: e.message }));
+      if (!r.ok) return errResult(r.error);
+      if (r.upToDate) {
+        return { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r };
+      }
+      log('ok', `插件已更新 ${r.from} → ${r.to}（重新加载后生效）`);
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ...r, needsReload: true }) }],
+        structuredContent: { ...r, needsReload: true },
       };
     }
 

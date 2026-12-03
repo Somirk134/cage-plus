@@ -175,6 +175,11 @@ code { font-family: var(--mono); font-size: 12px; }
 .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
 .btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 85%, #000); border-color: color-mix(in srgb, var(--danger) 85%, #000); }
 
+
+/* 更新徽标 */
+.update-badge { border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 12%, var(--paper)); color: var(--accent); font-size: 11px; font-weight: 600; border-radius: 20px; padding: 2px 9px; cursor: pointer; transition: background .15s; }
+.update-badge:hover { background: color-mix(in srgb, var(--accent) 22%, var(--paper)); }
+
 @media (max-width: 900px) { .home-grid { grid-template-columns: minmax(0, 1fr); } }
 .panel { border: 1px solid var(--line); border-radius: var(--radius); }
 .connection { margin-bottom: 28px; }

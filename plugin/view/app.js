@@ -756,6 +756,45 @@ function triggerDownload(csv, filename) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+async function checkUpdate(manual = false) {
+  try {
+    const r = await callTool('scheduler_check_update', {});
+    if (!r || !r.ok) {
+      if (manual) setNotice(r?.error || '检查更新失败', 'error');
+      return;
+    }
+    if (r.hasUpdate) {
+      const btn = $('btn-update');
+      btn.hidden = false;
+      btn.textContent = `↑ ${r.latest}`;
+      btn.title = `新版本 ${r.latest} 可用，点击更新`;
+      if (manual) setNotice(`发现新版本 ${r.latest}（当前 ${r.current}）`);
+    } else if (manual) {
+      $('btn-update').hidden = true;
+      setNotice(`已是最新版本 ${r.current}`);
+    }
+  } catch (e) {
+    if (manual) setNotice(e.message, 'error');
+  }
+}
+
+async function doUpdate() {
+  const ok = await confirmBox('更新插件', '将从 Gitee Release 下载最新版本并覆盖插件代码（不会动账号和日志数据）。更新后需要重新加载插件生效。', false);
+  if (!ok) return;
+  const btn = $('btn-update');
+  setBusy(btn, true, '更新中…');
+  try {
+    const r = await callTool('scheduler_apply_update', {});
+    if (r?.upToDate) setNotice(`已是最新版本 ${r.current}`);
+    else if (r?.ok) setNotice(`已更新到 ${r.to}，请到「插件」页点「重新加载」生效`);
+    else setNotice(r?.error || '更新失败', 'error');
+  } catch (e) {
+    setNotice(e.message, 'error');
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
 paintIcons();
 $('strategy-select').onchange = async (e) => {
   const next = e.target.value;
@@ -776,6 +815,8 @@ $('qa-usage').onclick = () => doUsage($('qa-usage'));
 $('qa-probe').onclick = () => doProbe(null, $('qa-probe'));
 $('qa-autodetect').onclick = () => doAutodetect($('qa-autodetect'));
 $('qa-login').onclick = () => doBrowserLogin($('qa-login'));
+$('qa-update').onclick = () => checkUpdate(true);
+$('btn-update').onclick = doUpdate;
 $('btn-add').onclick = () => openAdd();
 $('btn-add2').onclick = () => doBrowserLogin($('btn-add2'));
 $('btn-autodetect').onclick = () => doAutodetect($('btn-autodetect'));
@@ -839,4 +880,5 @@ async function copy(text) {
     $('note').textContent = `初始化失败：${e.message}`;
   }
   setInterval(refresh, 5000);
+  setTimeout(() => checkUpdate(false), 5000);
 })();
