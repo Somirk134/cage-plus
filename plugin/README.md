@@ -2,6 +2,16 @@
 
 把多个 claude.ai 免费账号组成一个池子，对外提供 Anthropic / OpenAI 双协议接口，撞到额度上限自动无感切号。这是 `cage-plus` 项目的 **Cage 插件形态**：侧栏新增「调度器」菜单，可视化管理 + 内置 HTTP 反向代理。
 
+## 内置更新
+
+插件自带更新功能，直接走本仓库的 Gitee Release：
+
+- 首页「检查更新」或标题旁 `↑ x.y.z` 徽标 → 查最新 Release
+- 点击更新 → 自动下载 `claude-scheduler-<version>.tar.gz` 并覆盖代码（不动账号/日志数据）
+- 完成后到 **插件** 页点「重新加载」生效
+
+也可以手动下载 Release 资产，解压到 `~/.claude-cage/plugins/claude-scheduler/` 覆盖。
+
 ## 核心能力
 
 - **浏览器 API 读凭据（支持无痕）**：通过浏览器控制服务（`127.0.0.1:18500/cookies`）直接读取当前标签的 sessionKey 明文，绕过 Chromium v10/v11 cookie 加密和 keyring 锁定，**连无痕（incognito）标签的登录账号也能自动识别**；失败自动回退旧的 cookie 文件解密方式。
